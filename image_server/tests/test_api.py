@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import io
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -341,6 +342,54 @@ def test_generation_returns_a_base64_png(client):
     with decode(body) as image:
         assert image.size == (2048, 2048)
         assert image.format == "PNG"
+
+
+def test_health_stays_responsive_while_a_render_is_running():
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingEngine(StubEngine):
+        def _render(self, request):
+            started.set()
+            release.wait(5)
+            return super()._render(request)
+
+    app = create_app(settings())
+    app.state.engine = BlockingEngine(settings())
+    results: dict = {}
+    try:
+        with TestClient(app) as client:
+            assert app.state.engine.wait_ready(10) is True
+
+            def render() -> None:
+                results["response"] = client.post(
+                    "/v1/images/generations",
+                    json={"prompt": PROMPT, "size": "512x512"},
+                )
+
+            thread = threading.Thread(target=render)
+            thread.start()
+            assert started.wait(5) is True, "render did not start"
+
+            # Without a worker thread the event loop would be blocked inside
+            # the render and /health would never answer.
+            health: dict = {}
+
+            def probe() -> None:
+                health["response"] = client.get("/health")
+
+            probe_thread = threading.Thread(target=probe, daemon=True)
+            probe_thread.start()
+            probe_thread.join(2.0)
+            assert not probe_thread.is_alive(), "/health blieb während des Renderns hängen"
+            assert health["response"].status_code == 200
+            assert health["response"].json()["status"] == "ready"
+
+            release.set()
+            thread.join(5)
+            assert results["response"].status_code == 200
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize(

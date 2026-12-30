@@ -42,6 +42,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import __version__
 from .config import (
@@ -466,7 +467,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         )
 
         try:
-            image, meta = engine.generate(request)
+            # A CPU render takes minutes. Running it on the event loop would
+            # freeze /health for the whole time, so the health check, the
+            # gateway probes and every other request would time out.
+            image, meta = await run_in_threadpool(engine.generate, request)
         except EngineError as exc:
             status = engine.status()
             code = LOADING_STATUS if status["loading"] else 500
