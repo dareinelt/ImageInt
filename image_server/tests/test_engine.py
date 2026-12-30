@@ -288,8 +288,8 @@ def test_renders_are_serialised_by_the_render_lock():
 # diffusers version guard
 # --------------------------------------------------------------------------- #
 def test_a_diffusers_without_the_pipeline_fails_with_an_actionable_message(monkeypatch):
-    """QwenImage21Pipeline needs diffusers>=0.41.0; older versions must not
-    silently fall back to a different pipeline."""
+    """QwenImage21Pipeline (and Turbo's saved sigmas) need diffusers>=0.42.0;
+    older versions must not silently fall back to a different pipeline."""
 
     fake_torch = types.SimpleNamespace(
         bfloat16=object(),
@@ -304,7 +304,7 @@ def test_a_diffusers_without_the_pipeline_fails_with_an_actionable_message(monke
 
     status = engine.status()
     assert status["state"] == "error"
-    assert "diffusers>=0.41.0" in status["error"]
+    assert "diffusers>=0.42.0" in status["error"]
     with pytest.raises(EngineError):
         engine.generate(request())
 
@@ -338,7 +338,7 @@ def test_the_pipeline_is_built_with_dtype_device_and_kv_cache(monkeypatch):
         bfloat16=object(),
         set_num_threads=lambda n: calls.setdefault("threads", n),
         Generator=lambda device: types.SimpleNamespace(manual_seed=lambda s: calls.setdefault("seed", s)),
-        inference_mode=lambda: _nullcontext(),
+        no_grad=lambda: _nullcontext(),
     )
     monkeypatch.setattr(DiffusersEngine, "_torch", lambda self: fake_torch)
     monkeypatch.setitem(
@@ -403,7 +403,7 @@ def test_a_negative_prompt_is_forwarded_when_guidance_is_on(monkeypatch):
     fake_torch = types.SimpleNamespace(
         bfloat16=object(),
         Generator=lambda device: types.SimpleNamespace(manual_seed=lambda s: None),
-        inference_mode=lambda: _nullcontext(),
+        no_grad=lambda: _nullcontext(),
     )
     monkeypatch.setattr(DiffusersEngine, "_torch", lambda self: fake_torch)
     monkeypatch.setitem(
@@ -475,7 +475,7 @@ def _fake_quant_modules(monkeypatch):
 
 @pytest.mark.parametrize("quant", ["int8", "int4"])
 def test_quantisation_maps_the_components_diffusers_expects(monkeypatch, quant):
-    """A bare ``QuantoConfig`` is rejected by diffusers>=0.41.0 and used to fail
+    """A bare ``QuantoConfig`` is rejected by diffusers>=0.42.0 and used to fail
     the whole load after the download had finished."""
 
     fake_config = _fake_quant_modules(monkeypatch)
@@ -488,6 +488,189 @@ def test_quantisation_maps_the_components_diffusers_expects(monkeypatch, quant):
     assert set(config.quant_mapping) == {"transformer", "text_encoder"}
     assert config.quant_mapping["transformer"].kwargs == {"weights_dtype": quant}
     assert config.quant_mapping["text_encoder"].kwargs == {"weights": quant}
+
+
+def test_turbo_is_quantised_to_q4_for_dit_and_text_encoder(monkeypatch):
+    """Turbo is served as Q4 regardless of the bf16 default of the base model."""
+
+    fake_config = _fake_quant_modules(monkeypatch)
+
+    engine = DiffusersEngine(
+        stub_settings(
+            engine="diffusers",
+            model="Qwen/Qwen-Image-2.1-Turbo",
+            cuda_gpu=True,
+            device="cuda",
+            quant="none",
+        )
+    )
+    config = engine._quantization_config(types.SimpleNamespace())
+
+    assert isinstance(config, fake_config)
+    assert set(config.quant_mapping) == {"transformer", "text_encoder"}
+    assert config.quant_mapping["transformer"].kwargs == {"weights_dtype": "int4"}
+    assert config.quant_mapping["text_encoder"].kwargs == {"weights": "int4"}
+
+
+def test_turbo_requires_a_detected_cuda_gpu():
+    """The Turbo checkpoint is not loaded on a CPU-only host by default."""
+
+    engine = DiffusersEngine(
+        stub_settings(
+            engine="diffusers",
+            model="Qwen/Qwen-Image-2.1-Turbo",
+            cuda_gpu=False,
+            allow_cpu_turbo=False,
+            device="cpu",
+        )
+    )
+    engine.ensure_loaded()
+
+    status = engine.status()
+    assert status["state"] == "error"
+    assert "CUDA-GPU" in status["error"]
+
+
+def test_turbo_can_be_enabled_for_cpu_test_mode(monkeypatch):
+    fake_config = _fake_quant_modules(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "diffusers",
+        types.SimpleNamespace(
+            QwenImage21Pipeline=type(
+                "FakePipeline",
+                (),
+                {
+                    "from_pretrained": classmethod(lambda cls, model, **kw: cls()),
+                    "to": lambda self, device: None,
+                    "set_progress_bar_config": lambda self, **kw: None,
+                },
+            )
+        ),
+    )
+    fake_torch = types.SimpleNamespace(bfloat16=object(), set_num_threads=lambda _n: None)
+    monkeypatch.setattr(DiffusersEngine, "_torch", lambda self: fake_torch)
+
+    engine = DiffusersEngine(
+        stub_settings(
+            engine="diffusers",
+            model="Qwen/Qwen-Image-2.1-Turbo",
+            cuda_gpu=False,
+            allow_cpu_turbo=True,
+            device="cpu",
+            quant="none",
+        )
+    )
+    engine.ensure_loaded()
+
+    status = engine.status()
+    assert status["state"] == "ready"
+    assert status["quant"] == "int4"
+    assert status["cpu_offload"] is False
+    assert "Qwen/Qwen-Image-2.1-Turbo" in status["available_models"]
+    assert fake_config is not None
+
+
+def test_cpu_offload_is_enabled_automatically_on_cuda(monkeypatch):
+    """The CUDA profile targets 8 GB VRAM and offloads to RAM by default."""
+
+    calls: dict = {}
+
+    class FakePipeline:
+        @classmethod
+        def from_pretrained(cls, model, **kwargs):
+            calls["model"] = model
+            return cls()
+
+        def enable_model_cpu_offload(self):
+            calls["offload"] = calls.get("offload", 0) + 1
+
+        def to(self, device):
+            calls["device"] = device
+
+        def set_progress_bar_config(self, **kwargs):
+            pass
+
+    fake_torch = types.SimpleNamespace(
+        bfloat16=object(),
+        set_num_threads=lambda _n: None,
+    )
+    monkeypatch.setattr(DiffusersEngine, "_torch", lambda self: fake_torch)
+    monkeypatch.setitem(
+        sys.modules,
+        "diffusers",
+        types.SimpleNamespace(QwenImage21Pipeline=FakePipeline),
+    )
+
+    engine = DiffusersEngine(
+        stub_settings(
+            engine="diffusers",
+            device="cuda",
+            cuda_gpu=True,
+            cpu_offload="auto",
+        )
+    )
+    engine.ensure_loaded()
+
+    assert engine.status()["state"] == "ready"
+    assert engine.status()["cpu_offload"] is True
+    assert calls["offload"] == 1
+    assert "device" not in calls
+
+
+def test_cpu_offload_can_be_switched_off_explicitly(monkeypatch):
+    calls: dict = {}
+
+    class FakePipeline:
+        @classmethod
+        def from_pretrained(cls, model, **kwargs):
+            return cls()
+
+        def enable_model_cpu_offload(self):
+            calls["offload"] = True
+
+        def to(self, device):
+            calls["device"] = device
+
+        def set_progress_bar_config(self, **kwargs):
+            pass
+
+    fake_torch = types.SimpleNamespace(
+        bfloat16=object(),
+        set_num_threads=lambda _n: None,
+    )
+    monkeypatch.setattr(DiffusersEngine, "_torch", lambda self: fake_torch)
+    monkeypatch.setitem(
+        sys.modules,
+        "diffusers",
+        types.SimpleNamespace(QwenImage21Pipeline=FakePipeline),
+    )
+
+    engine = DiffusersEngine(
+        stub_settings(
+            engine="diffusers",
+            device="cuda",
+            cuda_gpu=True,
+            cpu_offload="off",
+        )
+    )
+    engine.ensure_loaded()
+
+    assert "offload" not in calls
+    assert calls["device"] == "cuda"
+
+
+def test_turbo_reports_int4_quantisation_in_status():
+    engine = StubEngine(
+        stub_settings(
+            engine="stub",
+            model="Qwen/Qwen-Image-2.1-Turbo",
+            cuda_gpu=True,
+            device="cuda",
+        )
+    )
+    assert engine.status()["quant"] == "int4"
+    assert engine.status()["cpu_offload"] is True
 
 
 def test_quantisation_without_the_stack_fails_with_an_actionable_message(monkeypatch):

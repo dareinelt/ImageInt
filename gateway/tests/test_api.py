@@ -534,3 +534,113 @@ def test_a_stored_image_is_a_real_png(client, fake):
     job_id = client.post(GENERATE, json={"prompt": "Ein Berg"}).json()["job_id"]
     stored = main_module.runtime().registry.store.read(job_id)
     assert stored == png_bytes((16, 16))
+
+
+# --------------------------------------------------------------------------- #
+# Model selection
+# --------------------------------------------------------------------------- #
+TURBO = "Qwen/Qwen-Image-2.1-Turbo"
+BASE = "Qwen/Qwen-Image-2.1"
+
+
+def _image_health(model=BASE, models=(BASE,), cuda=False, quant="none"):
+    return {
+        "ok": True,
+        "state": "ready",
+        "model": model,
+        "available_models": list(models),
+        "cuda_gpu": cuda,
+        "cpu_offload": cuda,
+        "quant": quant,
+    }
+
+
+def test_models_hides_turbo_when_the_image_server_has_no_cuda_gpu(client, fake):
+    fake.health_bodies[IMAGE_HOST] = _image_health(cuda=False, models=(BASE,))
+    body = client.get("/v1/models").json()
+    ids = [entry["id"] for entry in body["image"]["available"]]
+    assert ids == [BASE]
+    assert body["image"]["cuda_gpu"] is False
+
+
+def test_models_lists_turbo_when_the_image_server_reports_a_cuda_gpu(client, fake):
+    fake.health_bodies[IMAGE_HOST] = _image_health(
+        cuda=True, models=(BASE, TURBO)
+    )
+    body = client.get("/v1/models").json()
+    entries = {entry["id"]: entry for entry in body["image"]["available"]}
+    assert set(entries) == {BASE, TURBO}
+    assert entries[TURBO]["steps"] == 8
+    assert entries[TURBO]["quant"] == "int4"
+    assert entries[BASE]["active"] is True
+    assert body["image"]["cuda_gpu"] is True
+
+
+def test_selecting_turbo_without_cuda_is_rejected(client, fake):
+    fake.health_bodies[IMAGE_HOST] = _image_health(cuda=False, models=(BASE,))
+    response = client.post("/v1/models/select", json={"model": TURBO})
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"] == "cuda_required"
+    assert "CUDA-GPU" in body["message"]
+    assert fake.selected_models == []
+
+
+def test_selecting_turbo_with_cuda_is_forwarded_to_the_image_server(client, fake):
+    fake.health_bodies[IMAGE_HOST] = _image_health(
+        cuda=True, models=(BASE, TURBO)
+    )
+    response = client.post("/v1/models/select", json={"model": TURBO})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["model"] == TURBO
+    assert fake.selected_models == [TURBO]
+
+
+def test_selecting_an_unknown_model_is_rejected(client, fake):
+    fake.health_bodies[IMAGE_HOST] = _image_health(cuda=True, models=(BASE, TURBO))
+    response = client.post("/v1/models/select", json={"model": "Qwen/Nope"})
+    assert response.status_code == 400
+    assert response.json()["error"] == "unknown_model"
+
+
+def test_generation_switches_the_image_model_and_asks_the_client_to_retry(client, fake):
+    fake.health_bodies[IMAGE_HOST] = _image_health(
+        cuda=True, models=(BASE, TURBO)
+    )
+    response = client.post(GENERATE, json={"prompt": "Ein Berg", "model": TURBO})
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"] == "service_loading"
+    assert body["component"] == "image"
+    assert response.headers["Retry-After"] == "15"
+    assert fake.selected_models == [TURBO]
+    assert fake.image_requests == []
+
+    # Once the image server reports Turbo as loaded, the same request renders.
+    fake.health_bodies[IMAGE_HOST] = _image_health(
+        model=TURBO, cuda=True, models=(BASE, TURBO), quant="int4"
+    )
+    done = client.post(GENERATE, json={"prompt": "Ein Berg", "model": TURBO})
+    assert done.status_code == 200, done.text
+    payload = fake.image_requests[-1]
+    assert payload["model"] == TURBO
+    assert payload["num_inference_steps"] == 8
+
+
+def test_generation_rejects_an_unknown_model(client, fake):
+    fake.health_bodies[IMAGE_HOST] = _image_health(cuda=True, models=(BASE, TURBO))
+    response = client.post(GENERATE, json={"prompt": "Ein Berg", "model": "Qwen/Nope"})
+    assert response.status_code == 400
+    assert response.json()["error"] == "unknown_model"
+
+
+def test_config_reports_the_selectable_image_models(client, fake):
+    fake.health_bodies[IMAGE_HOST] = _image_health(
+        cuda=True, models=(BASE, TURBO)
+    )
+    body = client.get("/v1/config").json()
+    assert body["image"]["active_model"] == BASE
+    assert [entry["id"] for entry in body["image"]["models"]] == [BASE, TURBO]
+    assert body["image"]["cuda_gpu"] is True

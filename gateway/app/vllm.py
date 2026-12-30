@@ -26,7 +26,13 @@ from typing import Any, Mapping, Optional
 
 import httpx
 
-from .config import IMAGE_ROUTE_PATHS, EnhancerSettings, ImageSettings
+from .config import (
+    IMAGE_ROUTE_PATHS,
+    TURBO_IMAGE_MODEL,
+    EnhancerSettings,
+    ImageSettings,
+    image_model_profile,
+)
 from .errors import not_configured, upstream_timeout, upstream_unavailable
 
 log = logging.getLogger("imageint.vllm")
@@ -139,16 +145,20 @@ def _clean_progress(raw: Any) -> dict:
     return progress
 
 
-def _health_progress(response: httpx.Response) -> dict:
-    """The ``progress`` object of a ``/health`` response, or ``{}``."""
+def _health_json(response: httpx.Response) -> dict:
+    """The decoded JSON object of a ``/health`` response, or ``{}``."""
 
     try:
         decoded = response.json()
     except ValueError:
         return {}
-    if not isinstance(decoded, dict):
-        return {}
-    return _clean_progress(decoded.get("progress"))
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def _health_progress(response: httpx.Response) -> dict:
+    """The ``progress`` object of a ``/health`` response, or ``{}``."""
+
+    return _clean_progress(_health_json(response).get("progress"))
 
 
 def _health_message(response: httpx.Response) -> str:
@@ -159,12 +169,7 @@ def _health_message(response: httpx.Response) -> str:
     code and has to dig through the container log.
     """
 
-    try:
-        decoded = response.json()
-    except ValueError:
-        return ""
-    if not isinstance(decoded, dict):
-        return ""
+    decoded = _health_json(response)
     for key in ("message", "detail"):
         value = decoded.get(key)
         if isinstance(value, str) and value.strip():
@@ -216,7 +221,41 @@ async def health(url: str, token: str, model: str, *, timeout: float = 10.0) -> 
             "message": f"Modellserver nicht erreichbar: {exc}",
         }
 
-    progress = _health_progress(response)
+    body = _health_json(response)
+    progress = _clean_progress(body.get("progress"))
+
+    # The image server reports its active model, available catalog and GPU
+    # capability in its health body. The static settings model is only the
+    # fallback for a server that does not (vLLM, an older image server).
+    reported_model = body.get("model")
+    if isinstance(reported_model, str) and reported_model.strip():
+        result["model"] = reported_model.strip()
+    available = body.get("available_models")
+    if isinstance(available, list):
+        result["available_models"] = [
+            item.strip()
+            for item in available
+            if isinstance(item, str) and item.strip()
+        ]
+    cuda_gpu = body.get("cuda_gpu")
+    if isinstance(cuda_gpu, bool):
+        result["cuda_gpu"] = cuda_gpu
+    cpu_offload = body.get("cpu_offload")
+    if isinstance(cpu_offload, bool):
+        result["cpu_offload"] = cpu_offload
+    quant = body.get("quant")
+    if isinstance(quant, str) and quant.strip():
+        result["quant"] = quant.strip()
+    gpu_name = body.get("gpu_name")
+    if isinstance(gpu_name, str) and gpu_name.strip():
+        result["gpu_name"] = gpu_name.strip()
+    gpu_memory = body.get("gpu_memory_gb")
+    if isinstance(gpu_memory, (int, float)) and not isinstance(gpu_memory, bool):
+        result["gpu_memory_gb"] = float(gpu_memory)
+    for key in ("device", "dtype", "engine"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            result[key] = value.strip()
 
     if response.status_code == 200:
         payload = {
@@ -256,6 +295,60 @@ async def health(url: str, token: str, model: str, *, timeout: float = 10.0) -> 
     if progress:
         payload["progress"] = progress
     return payload
+
+
+async def select_model(
+    settings: ImageSettings,
+    model: str,
+    *,
+    timeout: float = 60.0,
+) -> dict:
+    """Ask the image server to switch to another catalog checkpoint.
+
+    The image server unloads the current pipeline and loads the new weights in
+    the background, answering 200 when ready and 202 while loading. The gateway
+    only needs to know that the switch was accepted; readiness is reported by
+    the regular health probe.
+    """
+
+    if not settings.configured:
+        raise not_configured("Es ist kein Modellserver für die Bilderzeugung konfiguriert.")
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                settings.url + "/v1/models/select",
+                json={"model": model},
+                headers=_headers(settings.token, json_body=True),
+            )
+    except httpx.TimeoutException:
+        raise upstream_timeout(
+            "image_timeout",
+            f"Der Modellwechsel auf {model} hat nach {timeout:.0f} s nicht geantwortet.",
+        )
+    except httpx.HTTPError as exc:
+        raise upstream_unavailable("image_unavailable", f"Bildserver nicht erreichbar: {exc}")
+
+    try:
+        decoded = response.json()
+    except ValueError:
+        decoded = None
+
+    if response.status_code not in (200, 202) or not isinstance(decoded, dict):
+        raise upstream_unavailable(
+            "image_error",
+            _upstream_message(decoded) or f"Modellwechsel fehlgeschlagen (HTTP {response.status_code})",
+        )
+
+    return {
+        "ok": True,
+        "http": response.status_code,
+        "model": str(decoded.get("model") or model),
+        "state": str(decoded.get("state") or ""),
+        "ready": bool(decoded.get("ready")),
+        "loading": bool(decoded.get("loading")),
+        "message": str(decoded.get("message") or ""),
+    }
 
 
 async def warmup(url: str, token: str, *, timeout: float = 10.0) -> bool:
@@ -428,19 +521,39 @@ def _sse_data(line: str) -> Optional[str]:
     return None
 
 
+def _default_steps(settings: ImageSettings, model: str) -> int:
+    """Denoising steps to use when the request does not override them.
+
+    Turbo carries its own 8-step schedule and is always sent with 8; the base
+    model keeps ``IMAGEINT_IMAGE_STEPS`` (an explicit operator override wins).
+    """
+
+    profile = image_model_profile(model, settings.model)
+    profile_steps = int(profile.get("steps") or settings.steps)
+    if model == TURBO_IMAGE_MODEL:
+        return profile_steps
+    if model == settings.model:
+        return settings.steps
+    return profile_steps
+
+
 def build_image_payload(
     settings: ImageSettings,
     prompt: str,
     width: int,
     height: int,
     *,
+    model: Optional[str] = None,
     negative_prompt: str = "",
     steps: Optional[int] = None,
     seed: Optional[int] = None,
 ) -> dict:
     """Assemble the image-server request body for the configured route."""
 
-    effective_steps = settings.steps if steps is None else int(steps)
+    effective_model = (model or settings.model).strip() or settings.model
+    effective_steps = (
+        _default_steps(settings, effective_model) if steps is None else int(steps)
+    )
     effective_negative = (negative_prompt or settings.negative_prompt).strip()
 
     if settings.route == "chat":
@@ -457,13 +570,13 @@ def build_image_payload(
         if seed is not None:
             extra["seed"] = int(seed)
         return {
-            "model": settings.model,
+            "model": effective_model,
             "messages": [{"role": "user", "content": prompt}],
             "extra_body": extra,
         }
 
     payload: dict[str, Any] = {
-        "model": settings.model,
+        "model": effective_model,
         "prompt": prompt,
         # The dedicated Images API takes the canvas as `size`; `width`/`height`
         # belong to the chat-completions route and are ignored here.
@@ -542,7 +655,7 @@ async def generate_image(
         "content_type": content_type,
         "width": int(meta.get("width") or 0),
         "height": int(meta.get("height") or 0),
-        "model": str(meta.get("model") or settings.model),
+        "model": str(meta.get("model") or payload.get("model") or settings.model),
         "seed": meta.get("seed"),
         "latency_ms": latency_ms,
         "raw_meta": meta,

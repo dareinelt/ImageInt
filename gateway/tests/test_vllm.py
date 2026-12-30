@@ -131,6 +131,29 @@ async def test_health_omits_the_progress_of_a_bodyless_server(fake):
     assert "progress" not in result
 
 
+async def test_health_reports_the_active_model_catalog_and_cuda_capability(fake):
+    fake.health_bodies["image"] = {
+        "ok": True,
+        "state": "ready",
+        "model": "Qwen/Qwen-Image-2.1",
+        "available_models": ["Qwen/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1-Turbo"],
+        "cuda_gpu": True,
+        "cpu_offload": True,
+        "quant": "none",
+    }
+
+    result = await vllm.health(IMAGE_URL, "", "Qwen/Qwen-Image-2.1")
+
+    assert result["model"] == "Qwen/Qwen-Image-2.1"
+    assert result["available_models"] == [
+        "Qwen/Qwen-Image-2.1",
+        "Qwen/Qwen-Image-2.1-Turbo",
+    ]
+    assert result["cuda_gpu"] is True
+    assert result["cpu_offload"] is True
+    assert result["quant"] == "none"
+
+
 async def test_health_ignores_a_malformed_progress(fake):
     fake.health_bodies["image"] = {"progress": {"known": True, "percent": "viel"}}
     result = await vllm.health(IMAGE_URL, "", "Qwen/Qwen-Image-2.1")
@@ -205,6 +228,36 @@ def test_the_chat_payload_puts_the_image_parameters_in_extra_body():
         "negative_prompt": "unscharf",
         "seed": 3,
     }
+
+
+def test_the_turbo_payload_names_the_model_and_uses_eight_steps():
+    payload = vllm.build_image_payload(
+        image_settings(),
+        "ein Haus",
+        2048,
+        2048,
+        model="Qwen/Qwen-Image-2.1-Turbo",
+    )
+    assert payload["model"] == "Qwen/Qwen-Image-2.1-Turbo"
+    assert payload["num_inference_steps"] == 8
+
+
+def test_an_explicit_model_override_wins_over_the_configured_one():
+    payload = vllm.build_image_payload(
+        image_settings(), "ein Haus", 1024, 1024, model="Qwen/Qwen-Image-2.1-Turbo", steps=3
+    )
+    assert payload["model"] == "Qwen/Qwen-Image-2.1-Turbo"
+    assert payload["num_inference_steps"] == 3
+
+
+async def test_select_model_posts_the_selection_to_the_image_server(fake):
+    result = await vllm.select_model(
+        image_settings(), "Qwen/Qwen-Image-2.1-Turbo"
+    )
+    assert result["ok"] is True
+    assert result["model"] == "Qwen/Qwen-Image-2.1-Turbo"
+    assert result["loading"] is True
+    assert fake.selected_models == ["Qwen/Qwen-Image-2.1-Turbo"]
 
 
 async def test_generate_image_decodes_the_images_answer(fake):

@@ -47,9 +47,22 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import __version__, enhancer as enhancer_module, host, pipeline, progresslog, ratios
-from .config import IMAGE_ROUTE_PATHS, Settings, get_settings
-from .errors import ImageIntError, bad_request, not_found, payload_too_large, unauthorized
+from . import __version__, enhancer as enhancer_module, host, pipeline, progresslog, ratios, vllm
+from .config import (
+    IMAGE_ROUTE_PATHS,
+    TURBO_IMAGE_MODEL,
+    Settings,
+    get_settings,
+    image_model_profile,
+)
+from .errors import (
+    ImageIntError,
+    bad_request,
+    not_found,
+    payload_too_large,
+    service_loading,
+    unauthorized,
+)
 from .health import COMPONENTS, HealthMonitor
 from .jobs import DONE, ERROR, JobRegistry
 from .storage import ImageStore
@@ -74,7 +87,67 @@ class Runtime:
             self.store,
             partial(pipeline.run_generation, settings=settings, store=self.store),
         )
+        #: Global image model used for every request that does not name one.
+        #: Updated when the admin selects another model; the image server is
+        #: the source of truth and its `/health` probe overwrites this value.
+        self.active_model = settings.image.model.strip() or settings.image.model
         self.started_at = time.time()
+
+
+def _image_available_ids(state: Optional[dict] = None) -> list[str]:
+    """Model ids the image server may serve.
+
+    A new image server lists its catalog in ``/health`` (``available_models``)
+    and omits Turbo on a host without a CUDA GPU. An older server does not
+    report the list; for it only the configured checkpoint is safe.
+    """
+
+    ids: list[str] = []
+    if state and isinstance(state.get("available_models"), list):
+        ids = [
+            str(item).strip()
+            for item in state["available_models"]
+            if isinstance(item, str) and item.strip()
+        ]
+    if not ids:
+        ids = [runtime().settings.image.model]
+    return ids
+
+
+def _image_models_section(state: Optional[dict] = None) -> dict:
+    """The ``image`` block of ``/v1/models`` and ``/v1/config``."""
+
+    settings = runtime().settings
+    component = state or {}
+    active = str(component.get("model") or runtime().active_model or settings.image.model)
+    available: list[dict] = []
+    for model_id in _image_available_ids(component):
+        profile = image_model_profile(model_id, settings.image.model)
+        quant = profile.get("quant")
+        if not quant:
+            quant = component.get("quant") if model_id == active else None
+        if not quant:
+            quant = settings.image.quant
+        available.append(
+            {
+                "id": model_id,
+                "label": profile["label"],
+                "description": profile["description"],
+                "steps": profile["steps"],
+                "true_cfg_scale": profile["true_cfg_scale"],
+                "quant": quant,
+                "default": model_id == settings.image.model,
+                "active": model_id == active,
+            }
+        )
+    return {
+        "active": active,
+        "default": settings.image.model,
+        "configured": settings.image.model,
+        "cuda_gpu": bool(component.get("cuda_gpu", False)),
+        "cpu_offload": bool(component.get("cpu_offload", False)),
+        "available": available,
+    }
 
 
 _runtime: Optional[Runtime] = None
@@ -159,12 +232,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ImageInt",
     version=__version__,
-    summary="Bilderzeugung für LLMInt (vLLM + Qwen-Image-2.1)",
+    summary="Bilderzeugung für LLMInt (Qwen-Image-2.1 und Turbo)",
     description=(
         "Eigenständiger Bild-Endpunkt für LLMInt. Ersetzt die ComfyUI- und "
         "AUTOMATIC1111-Integration und übernimmt deren Tool-Namen generate_image. "
-        "Prompt-Enhancement und Bilderzeugung laufen auf Qwen-Image-2.1, "
-        "serviert von vLLM im CPU-Betrieb."
+        "Prompt-Enhancement und Bilderzeugung laufen auf Qwen-Image-2.1; mit "
+        "erkannter CUDA-GPU zusätzlich auf Qwen-Image-2.1-Turbo (Q4)."
     ),
     lifespan=lifespan,
 )
@@ -208,6 +281,13 @@ class GenerationRequest(BaseModel):
     """
 
     prompt: str = Field(..., description="Der Bildwunsch, z. B. 'Ein roter Panda im Schnee'.")
+    model: str = Field(
+        "",
+        description=(
+            "Bildmodell, z. B. 'Qwen/Qwen-Image-2.1' oder "
+            "'Qwen/Qwen-Image-2.1-Turbo'. Leer = global gewähltes Modell."
+        ),
+    )
     size: str = Field("", description="Ausdrückliche Größe wie '1024x1024' oder ein Verhältnis wie '16:9'.")
     ratio: str = Field("", description="Seitenverhältnis, falls kein size angegeben ist.")
     width: int = Field(0, ge=0, le=8192, description="Breite in Pixeln (0 = vom Enhancer bestimmen).")
@@ -230,6 +310,15 @@ class EnhanceRequest(BaseModel):
     """Body of ``POST /v1/enhance``."""
 
     prompt: str = Field(..., description="Der umzuschreibende Bildwunsch.")
+
+
+class ModelSelectRequest(BaseModel):
+    """Body of ``POST /v1/models/select``."""
+
+    model: str = Field(
+        ...,
+        description="Repository-ID des Bildmodells, z. B. 'Qwen/Qwen-Image-2.1-Turbo'.",
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -304,7 +393,10 @@ async def root() -> dict:
         "ok": True,
         "service": "imageint",
         "version": __version__,
-        "description": "Bilderzeugung für LLMInt auf Basis von Qwen-Image-2.1 (diffusers, CPU).",
+        "description": (
+            "Bilderzeugung für LLMInt auf Basis von Qwen-Image-2.1 "
+            "(und Qwen-Image-2.1-Turbo mit CUDA-GPU)."
+        ),
         "tool": "generate_image",
         "endpoints": [
             "/health",
@@ -312,6 +404,7 @@ async def root() -> dict:
             "/v1/health",
             "/v1/config",
             "/v1/models",
+            "/v1/models/select",
             "/v1/ratios",
             "/v1/enhance",
             "/v1/images/generations",
@@ -411,6 +504,8 @@ async def config() -> dict:
     """The effective configuration, so the admin area can show what is running."""
 
     settings = runtime().settings
+    snapshot = await runtime().health.snapshot()
+    image_models = _image_models_section(snapshot["components"].get("image"))
     return {
         "ok": True,
         "service": "imageint",
@@ -435,7 +530,11 @@ async def config() -> dict:
         },
         "image": {
             "url": settings.image.url,
-            "model": settings.image.model,
+            "model": image_models["active"],
+            "configured_model": settings.image.model,
+            "active_model": image_models["active"],
+            "models": image_models["available"],
+            "cuda_gpu": image_models["cuda_gpu"],
             "quant": settings.image.quant,
             "route": settings.image.route,
             "route_path": IMAGE_ROUTE_PATHS.get(
@@ -454,9 +553,10 @@ async def config() -> dict:
 
 @app.get("/v1/models", tags=["service"], dependencies=[Depends(require_token)])
 async def models() -> dict:
-    """Both model servers with their current state."""
+    """Both model servers with their current state and the selectable models."""
 
     snapshot = await runtime().health.snapshot(force=True)
+    image_component = snapshot["components"]["image"]
     return {
         "ok": True,
         "service": "imageint",
@@ -473,7 +573,67 @@ async def models() -> dict:
             }
             for name in COMPONENTS
         },
+        "image": _image_models_section(image_component),
         "quant": runtime().settings.image.quant,
+    }
+
+
+@app.post(
+    "/v1/models/select",
+    tags=["service"],
+    dependencies=[Depends(require_token)],
+)
+async def select_model(payload: ModelSelectRequest) -> dict:
+    """Switch the global image model for all users.
+
+    The selection is forwarded to the image server, which unloads the current
+    checkpoint and loads the new one in the background. While it loads,
+    ``/v1/ready`` answers 503 with the new model id and download progress; the
+    next generation request before that is a transient ``service_loading``.
+    """
+
+    model = payload.model.strip()
+    if not model:
+        raise bad_request("Es wurde kein Modellname übergeben.")
+
+    settings = runtime().settings
+    state = await runtime().health.probe("image", force=True)
+    available = _image_available_ids(state)
+    if model not in available:
+        if model == TURBO_IMAGE_MODEL:
+            raise bad_request(
+                "Qwen-Image-2.1-Turbo wird nur mit erkannter CUDA-GPU bereitgestellt.",
+                "cuda_required",
+            )
+        raise bad_request(
+            f"Unbekanntes Bildmodell '{model}'. Verfügbar: {', '.join(available)}.",
+            "unknown_model",
+        )
+
+    result = await vllm.select_model(settings.image, model)
+    runtime().active_model = model
+    runtime().health.invalidate("image")
+    state = await runtime().health.probe("image", force=True)
+    ready = bool(state["ready"])
+    return {
+        "ok": True,
+        "model": model,
+        "active_model": state.get("model") or runtime().active_model,
+        "available_models": _image_available_ids(state),
+        "state": state["state"],
+        "ready": ready,
+        "loading": bool(state["transient"]),
+        "cuda_gpu": bool(state.get("cuda_gpu", False)),
+        "quant": state.get("quant") or "",
+        "message": (
+            result.get("message")
+            or (
+                f"Das Bildmodell {model} ist geladen."
+                if ready
+                else f"Das Bildmodell {model} wird geladen."
+            )
+        ),
+        "component": state,
     }
 
 
@@ -595,9 +755,49 @@ async def generate_image(payload: GenerationRequest, request: Request) -> JSONRe
     # one sentence instead of a generic loading error.
     if settings.enhancer.enabled and pipeline.wants_enhancer(payload.model_dump(), settings):
         await runtime().health.require_ready("enhancer")
-    await runtime().health.require_ready("image")
 
-    job = registry.submit(prompt, payload.model_dump())
+    model = (
+        (payload.model or "").strip()
+        or runtime().active_model
+        or settings.image.model
+    )
+    image_state = await runtime().health.require_ready("image")
+    available = _image_available_ids(image_state)
+    if model not in available:
+        if model == TURBO_IMAGE_MODEL:
+            raise bad_request(
+                "Qwen-Image-2.1-Turbo wird nur mit erkannter CUDA-GPU bereitgestellt.",
+                "cuda_required",
+            )
+        raise bad_request(
+            f"Unbekanntes Bildmodell '{model}'. Verfügbar: {', '.join(available)}.",
+            "unknown_model",
+        )
+
+    # The image server is the source of truth for the loaded checkpoint. If a
+    # request names another available one, start the switch and answer with the
+    # transient 503 the loading contract uses; the client retries after the
+    # weights are loaded.
+    loaded_model = str(image_state.get("model") or "").strip()
+    if loaded_model and loaded_model != model:
+        result = await vllm.select_model(settings.image, model)
+        runtime().active_model = model
+        runtime().health.invalidate("image")
+        retry_after = settings.loading_retry_after
+        raise service_loading(
+            "image",
+            result.get("message")
+            or (
+                f"Das Bildmodell {model} wird geladen. Bitte nach "
+                f"{retry_after} Sekunden erneut versuchen."
+            ),
+            retry_after,
+        )
+    runtime().active_model = loaded_model or model
+
+    request_data = payload.model_dump()
+    request_data["model"] = model
+    job = registry.submit(prompt, request_data)
     base_url = settings.public_url or str(request.base_url).rstrip("/")
 
     if payload.wait and await registry.wait(job, settings.sync_timeout_seconds):

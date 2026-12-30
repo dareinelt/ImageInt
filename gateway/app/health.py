@@ -123,6 +123,27 @@ class HealthMonitor:
         if state == READY:
             self._ever_ready[component] = True
 
+        # The image server reports which checkpoints it may serve, whether it
+        # has a CUDA GPU and the quantisation of the active checkpoint. These
+        # fields are absent on vLLM / older servers and thus simply omitted.
+        if isinstance(result.get("available_models"), list):
+            payload["available_models"] = list(result["available_models"])
+        if isinstance(result.get("cuda_gpu"), bool):
+            payload["cuda_gpu"] = result["cuda_gpu"]
+        if isinstance(result.get("cpu_offload"), bool):
+            payload["cpu_offload"] = result["cpu_offload"]
+        quant = result.get("quant")
+        if isinstance(quant, str) and quant:
+            payload["quant"] = quant
+        if isinstance(result.get("gpu_name"), str) and result["gpu_name"]:
+            payload["gpu_name"] = result["gpu_name"]
+        if isinstance(result.get("gpu_memory_gb"), (int, float)):
+            payload["gpu_memory_gb"] = result["gpu_memory_gb"]
+        for key in ("device", "dtype", "engine"):
+            value = result.get(key)
+            if isinstance(value, str) and value:
+                payload[key] = value
+
         # The model servers report download progress in their health body; the
         # admin UI draws a determinate bar from it. Omitted while nothing is
         # downloading, which is what keeps the bar indeterminate there.
@@ -228,6 +249,12 @@ class HealthMonitor:
             f"{component}_unavailable",
             f"{label} ist nicht erreichbar. {state['message']}",
         )
+
+    def invalidate(self, component: str) -> None:
+        """Drop only the cached probe of one component."""
+
+        self._cache.pop(component, None)
+        self._cache_at.pop(component, None)
 
     def reset(self) -> None:
         """Drop all cached state; used by tests and after a config change."""

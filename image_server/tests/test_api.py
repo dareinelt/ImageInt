@@ -22,7 +22,7 @@ from PIL import Image
 
 from image_server.app import ImageRequest, create_app, resolve_size
 from image_server.config import DEFAULT_MAX_PIXELS, Settings
-from image_server.engine import BaseEngine, EngineError
+from image_server.engine import BaseEngine, EngineError, StubEngine
 
 PROMPT = "Ein Bergsee im Morgennebel, fotorealistisch"
 
@@ -199,6 +199,126 @@ def test_models_lists_the_served_checkpoint(client):
     assert entry["dtype"] == "bfloat16"
     assert entry["quant"] == "none"
     assert entry["engine"] == "stub"
+
+
+def test_models_hides_turbo_without_a_cuda_gpu(client):
+    body = client.get("/v1/models").json()
+    ids = [entry["id"] for entry in body["data"]]
+    assert ids == ["Qwen/Qwen-Image-2.1"]
+    assert body["active"] == "Qwen/Qwen-Image-2.1"
+
+
+def test_models_lists_turbo_with_q4_on_a_cuda_gpu():
+    gpu_settings = settings(cuda_gpu=True, device="cuda")
+    app = create_app(gpu_settings)
+    with TestClient(app) as client:
+        assert app.state.engine.wait_ready(10) is True
+        body = client.get("/v1/models").json()
+
+    entries = {entry["id"]: entry for entry in body["data"]}
+    assert set(entries) == {"Qwen/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1-Turbo"}
+    assert entries["Qwen/Qwen-Image-2.1-Turbo"]["quant"] == "int4"
+    assert entries["Qwen/Qwen-Image-2.1-Turbo"]["steps"] == 8
+    assert entries["Qwen/Qwen-Image-2.1-Turbo"]["active"] is False
+    assert body["data"][0]["id"] == "Qwen/Qwen-Image-2.1"
+
+
+def test_selecting_turbo_without_cuda_is_rejected(client):
+    response = client.post(
+        "/v1/models/select", json={"model": "Qwen/Qwen-Image-2.1-Turbo"}
+    )
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"]["code"] == "cuda_required"
+    assert "CUDA-GPU" in body["error"]["message"]
+
+
+def test_generating_with_turbo_without_cuda_is_rejected(client):
+    response = client.post(
+        "/v1/images/generations",
+        json={"prompt": PROMPT, "model": "Qwen/Qwen-Image-2.1-Turbo"},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "cuda_required"
+
+
+def test_selecting_an_unknown_model_is_rejected(client):
+    response = client.post("/v1/models/select", json={"model": "Qwen/Nope"})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "unknown_model"
+
+
+def test_selecting_turbo_switches_the_served_model_on_cuda():
+    gpu_settings = settings(cuda_gpu=True, device="cuda")
+    app = create_app(gpu_settings)
+    with TestClient(app) as client:
+        assert app.state.engine.wait_ready(10) is True
+        response = client.post(
+            "/v1/models/select", json={"model": "Qwen/Qwen-Image-2.1-Turbo"}
+        )
+        assert response.status_code == 202
+        assert response.json()["loading"] is True
+        assert response.json()["model"] == "Qwen/Qwen-Image-2.1-Turbo"
+        assert app.state.engine.wait_ready(10) is True
+
+        models = client.get("/v1/models").json()
+        assert models["active"] == "Qwen/Qwen-Image-2.1-Turbo"
+        assert models["data"][0]["id"] == "Qwen/Qwen-Image-2.1-Turbo"
+        assert models["data"][0]["active"] is True
+        assert models["data"][0]["quant"] == "int4"
+
+        generated = client.post(
+            "/v1/images/generations", json={"prompt": PROMPT, "size": "512x512"}
+        )
+        assert generated.status_code == 200
+        body = generated.json()
+        assert body["model"] == "Qwen/Qwen-Image-2.1-Turbo"
+        assert body["data"][0]["model"] == "Qwen/Qwen-Image-2.1-Turbo"
+
+
+def test_a_generation_naming_another_model_starts_the_switch():
+    gpu_settings = settings(cuda_gpu=True, device="cuda")
+    app = create_app(gpu_settings)
+    with TestClient(app) as client:
+        assert app.state.engine.wait_ready(10) is True
+        response = client.post(
+            "/v1/images/generations",
+            json={"prompt": PROMPT, "model": "Qwen/Qwen-Image-2.1-Turbo"},
+        )
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "engine_unavailable"
+        assert app.state.engine.model == "Qwen/Qwen-Image-2.1-Turbo"
+        assert app.state.engine.wait_ready(10) is True
+
+        done = client.post(
+            "/v1/images/generations",
+            json={"prompt": PROMPT, "model": "Qwen/Qwen-Image-2.1-Turbo", "size": "512x512"},
+        )
+        assert done.status_code == 200
+        assert done.json()["model"] == "Qwen/Qwen-Image-2.1-Turbo"
+
+
+def test_turbo_uses_eight_steps_by_default():
+    """The Turbo checkpoint carries an 8-step schedule; the server sends 8."""
+
+    seen: list = []
+
+    class RecordingStub(StubEngine):
+        def _render(self, request):
+            seen.append(request)
+            return super()._render(request)
+
+    gpu_settings = settings(cuda_gpu=True, device="cuda")
+    app = create_app(gpu_settings)
+    app.state.engine = RecordingStub(gpu_settings)
+    with TestClient(app) as client:
+        app.state.engine.select_model("Qwen/Qwen-Image-2.1-Turbo")
+        assert app.state.engine.wait_ready(10) is True
+        response = client.post(
+            "/v1/images/generations", json={"prompt": PROMPT, "size": "512x512"}
+        )
+    assert response.status_code == 200
+    assert seen[-1].steps == 8
 
 
 # --------------------------------------------------------------------------- #

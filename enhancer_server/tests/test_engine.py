@@ -606,7 +606,7 @@ def fake_torch(monkeypatch, *, threads_log=None) -> types.ModuleType:
     module.set_num_threads = lambda count: (
         threads_log.append(count) if threads_log is not None else None
     )
-    module.inference_mode = lambda: nullcontext()
+    module.no_grad = lambda: nullcontext()
     monkeypatch.setitem(sys.modules, "torch", module)
     return module
 
