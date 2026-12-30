@@ -219,6 +219,16 @@ def test_config_masks_the_token(client):
     assert body["image"]["route_path"] == "/v1/images/generations"
 
 
+def test_timeouts_cover_slow_cpu_runs(client):
+    """A 2K CPU render takes tens of minutes; the default cap must not cut it off."""
+
+    from app import config as config_module
+
+    body = client.get("/v1/config").json()
+    assert body["image"]["timeout"] == 7200
+    assert config_module.get_settings().enhancer.timeout == 1800
+
+
 def test_config_reports_the_chat_route_when_selected(client_factory):
     with client_factory(IMAGEINT_IMAGE_ROUTE="chat") as client:
         body = client.get("/v1/config").json()

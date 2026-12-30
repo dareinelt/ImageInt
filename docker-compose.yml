@@ -113,7 +113,8 @@ services:
       # The repository id, because it is also what the enhancer container loads.
       IMAGEINT_PE_MODEL: ${IMAGEINT_PE_MODEL:-Qwen/Qwen-Image-2.1-PE-T2I}
       IMAGEINT_PE_TOKEN: ${IMAGEINT_PE_TOKEN:-}
-      IMAGEINT_PE_TIMEOUT: ${IMAGEINT_PE_TIMEOUT:-900}
+      # CPU thinking can take several minutes; 1800 s leaves headroom.
+      IMAGEINT_PE_TIMEOUT: ${IMAGEINT_PE_TIMEOUT:-1800}
       # false renders the user prompt verbatim: the mode for a host that cannot
       # keep the 19 GB enhancer and the image pipeline resident at once.
       IMAGEINT_PE_ENABLED: ${IMAGEINT_PE_ENABLED:-true}
@@ -133,7 +134,9 @@ services:
       # container through the same variable. bf16 is the default there.
       IMAGEINT_IMAGE_QUANT: ${IMAGEINT_IMAGE_QUANT:-none}
       IMAGEINT_IMAGE_TOKEN: ${IMAGEINT_IMAGE_TOKEN:-}
-      IMAGEINT_IMAGE_TIMEOUT: ${IMAGEINT_IMAGE_TIMEOUT:-1800}
+      # A full 2K render on CPU takes tens of minutes; 7200 s avoids cutting a
+      # running render off before the image server answers.
+      IMAGEINT_IMAGE_TIMEOUT: ${IMAGEINT_IMAGE_TIMEOUT:-7200}
       # The image server implements the OpenAI Images API on
       # /v1/images/generations. "chat" is a compatibility fallback for a
       # deployment that fronts a chat-completions image model instead.

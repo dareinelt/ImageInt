@@ -224,7 +224,7 @@ Die wirksame Konfiguration. Tokens werden maskiert ausgegeben.
     "steps": 40,
     "true_cfg_scale": 1.0,
     "max_pixels": 4300800,
-    "timeout": 1800
+    "timeout": 7200
   },
   "host": {
     "avx2": true,
