@@ -300,6 +300,25 @@ def test_generation_sends_the_enhanced_prompt_to_the_image_model(client, fake):
     assert payload["true_cfg_scale"] == 1.0
 
 
+def test_generation_forwards_an_enhanced_prompt_longer_than_the_user_limit(client, fake):
+    """IMAGEINT_MAX_PROMPT_CHARS bounds the user brief, not the rewritten prompt.
+
+    The enhancer routinely produces more than 4,000 characters; the gateway must
+    pass that prompt on intact instead of applying the user-prompt limit to it.
+    """
+
+    long_prompt = " ".join(["A detailed sentence about the scene."] * 150)
+    assert len(long_prompt) > 4000
+    fake.enhancer_answer = json.dumps(
+        {"rewritten_prompt": long_prompt, "wh_ratio": "3:2"}
+    )
+
+    response = client.post(GENERATE, json={"prompt": "Ein roter Panda im Schnee"})
+
+    assert response.status_code == 200, response.text
+    assert fake.image_requests[-1]["prompt"] == long_prompt
+
+
 def test_generation_can_skip_the_enhancer(client, fake):
     client.post(GENERATE, json={"prompt": "Ein roter Panda", "enhance": False})
     assert fake.enhancer_requests == []

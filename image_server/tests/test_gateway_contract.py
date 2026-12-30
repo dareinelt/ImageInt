@@ -55,6 +55,20 @@ def test_the_gateway_payload_is_answered_in_the_shape_the_gateway_reads():
     assert meta["seed"] is not None
 
 
+def test_a_long_enhanced_prompt_survives_the_round_trip():
+    """The enhancer sends 4,000+ character prompts to the image server."""
+
+    enhanced = " ".join(["A detailed sentence about the scene."] * 200)
+    assert len(enhanced) > 4000
+
+    app = create_app(Settings(engine="stub", preload=True))
+    with TestClient(app) as client:
+        app.state.engine.ensure_loaded()
+        payload = vllm.build_image_payload(config.ImageSettings(), enhanced, 2528, 1696)
+        response = client.post("/v1/images/generations", json=payload)
+    assert response.status_code == 200, response.text
+
+
 def test_the_documented_canvas_survives_the_round_trip_unchanged():
     """2400x1792 is not a multiple of 64, and the gateway sends it verbatim."""
 

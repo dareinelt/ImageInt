@@ -224,6 +224,13 @@ Eingabe, mit der das Modell trainiert wurde. Die Sampling-Parameter
 Wird `wh_ratio` nicht geparst, fällt der Gateway auf das native 2K-Format
 zurück, statt die Anfrage abzulehnen; das Feld `parse_ok` im Job zeigt es an.
 
+Weil der Enhancer den kurzen Wunsch in einen langen Prompt umschreibt
+(400–500 Wörter, 3000–4000+ Zeichen), begrenzt `IMAGEINT_MAX_PROMPT_CHARS`
+(Standard 4000) nur den **Nutzer-Prompt** am Gateway. Der Bildserver akzeptiert
+den umgeschriebenen Prompt bis `IMAGEINT_IMAGE_MAX_PROMPT_CHARS` (Standard
+16000); dieser Wert deckt die Enhancer-Ausgabe und bleibt unter dem gemeinsamen
+Token-Budget von Text-Encoder und Bild-Latenten.
+
 ---
 
 ## Speicherbudget und Profile

@@ -48,6 +48,9 @@ def test_documented_defaults():
     assert settings.preload is True
     assert settings.port == 8000
     assert settings.auth_required is False
+    # The enhancer writes 400-500-word prompts (3,000-4,000+ characters), so the
+    # image server must accept more than the user prompt limit of 4,000.
+    assert settings.max_prompt_chars == config.DEFAULT_MAX_PROMPT_CHARS == 16000
 
 
 def test_available_models_hide_turbo_without_cuda():
@@ -146,11 +149,13 @@ def test_numeric_overrides(monkeypatch):
     monkeypatch.setenv("IMAGEINT_IMAGE_TRUE_CFG_SCALE", "4.5")
     monkeypatch.setenv("IMAGEINT_IMAGE_CPU_THREADS", "8")
     monkeypatch.setenv("IMAGEINT_IMAGE_MAX_PIXELS", "1048576")
+    monkeypatch.setenv("IMAGEINT_IMAGE_MAX_PROMPT_CHARS", "9000")
     settings = config.load_settings()
     assert settings.steps == 8
     assert settings.true_cfg_scale == 4.5
     assert settings.cpu_threads == 8
     assert settings.max_pixels == 1048576
+    assert settings.max_prompt_chars == 9000
 
 
 @pytest.mark.parametrize("raw", ["1", "true", "TRUE", "yes", "on", "ja"])

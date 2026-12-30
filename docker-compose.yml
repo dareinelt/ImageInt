@@ -212,6 +212,9 @@ services:
       # The enhancer emits a long structured prompt; 32k covers prompt plus
       # answer. Raising this costs KV cache memory.
       IMAGEINT_PE_CONTEXT: ${IMAGEINT_PE_CONTEXT:-32768}
+      # Longest user prompt the enhancer accepts, in characters. The gateway
+      # applies the same limit before it queues a job.
+      IMAGEINT_PE_MAX_PROMPT_CHARS: ${IMAGEINT_PE_MAX_PROMPT_CHARS:-4000}
       # Artificial delay of the stub engine, in seconds. Only meaningful with
       # IMAGEINT_PE_ENGINE=stub.
       IMAGEINT_PE_STUB_DELAY: ${IMAGEINT_PE_STUB_DELAY:-0}
@@ -292,6 +295,11 @@ services:
       IMAGEINT_IMAGE_TRUE_CFG_SCALE: ${IMAGEINT_IMAGE_TRUE_CFG_SCALE:-1.0}
       IMAGEINT_IMAGE_NEGATIVE_PROMPT: ${IMAGEINT_IMAGE_NEGATIVE_PROMPT:-}
       IMAGEINT_IMAGE_MAX_PIXELS: ${IMAGEINT_IMAGE_MAX_PIXELS:-4300800}
+      # Longest prompt the image server accepts, in characters. The enhancer
+      # sends the rewritten prompt (400-500 words and more for dense frames),
+      # so this has to cover the enhancer's long output; the gateway's
+      # IMAGEINT_MAX_PROMPT_CHARS limits the short user prompt separately.
+      IMAGEINT_IMAGE_MAX_PROMPT_CHARS: ${IMAGEINT_IMAGE_MAX_PROMPT_CHARS:-16000}
       # CUDA only: share of VRAM the pipeline may allocate. 0 disables the cap.
       # The left-hand name is what the server reads; the right-hand one is the
       # shared limit the .env file documents.

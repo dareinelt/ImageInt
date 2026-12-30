@@ -361,6 +361,12 @@ Der eigentliche Endpunkt und der einzige, den LLMInt im Normalbetrieb aufruft.
 | `wait` | bool | `true` | Bis `IMAGEINT_SYNC_TIMEOUT` warten, sonst sofort 202 |
 | `include_image` | bool | `true` | Das Bild als base64 in die Antwort legen |
 
+`IMAGEINT_MAX_PROMPT_CHARS` (Standard 4000) begrenzt den **Nutzer-Prompt** an
+der Eingabe. Der Enhancer schreibt ihn danach in einen deutlich längeren Prompt
+um (400–500 Wörter, 3000–4000+ Zeichen); der Bildserver akzeptiert diesen
+umgeschriebenen Prompt bis `IMAGEINT_IMAGE_MAX_PROMPT_CHARS` (Standard 16000).
+Die Antwort mit dem PNG als base64 hat mit dieser Grenze nichts zu tun.
+
 Ein Aufruf, wie LLMInt ihn macht — nur `prompt`:
 
 ```bash
