@@ -290,7 +290,11 @@ einen Aufruf der neuen Bibliothek ersetzt:
    - `enhancing` → „Der Bildwunsch wird ausgearbeitet …"
    - `rendering` → „Das Bild wird gezeichnet …"
    Das ist auf einer CPU die einzige ehrliche Rückmeldung, die man geben kann.
-   Die Obergrenze ist der Endpunkt-`timeout`.
+   Die Obergrenze ist der Endpunkt-`timeout`. Der Gateway wartet seinerseits bis
+`IMAGEINT_IMAGE_TIMEOUT` (Standard 7200 s) auf den Render; ein volles 2K-Bild
+kann auf einer CPU einige zehn Minuten brauchen. Solange der Auftrag läuft,
+pollt der Browser weiter und zeigt den Fortschritt, statt in einen Timeout zu
+laufen.
 
 4. **Ergebnis.** Bei `status = done` liefert `image_url` das fertige PNG. Diese
    URL kommt als Tool-Ergebnis zurück, damit das Text-LLM sie wie bisher als

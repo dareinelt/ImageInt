@@ -132,6 +132,19 @@ ENGINES = ("diffusers", "stub")
 #: ratios the model card documents (2400x1792); 16:9 (2752x1536) fits under it.
 DEFAULT_MAX_PIXELS = 4300800
 
+#: Upper length of an accepted prompt, in characters. The image server receives
+#: the *rewritten* prompt from the Qwen-Image-2.1 prompt enhancer, not the short
+#: user brief: the checkpoint's system prompt asks for 400-500 words (roughly
+#: 3,000-4,000 characters) and explicitly allows dense frames to run longer.
+#: The old 4,000-character guard was sized for the user prompt and rejected the
+#: enhancer's own output with "Der Prompt ist länger als 4000 Zeichen.".
+#:
+#: The text encoder shares a ~9,216-token joint sequence with the image latents
+#: (roughly 4,100-4,200 tokens at a 2K canvas), leaving room for about 4,800
+#: English tokens -- around 19,500 characters. 16,000 characters stay safely
+#: below that while covering even very detailed rewritten prompts.
+DEFAULT_MAX_PROMPT_CHARS = 16000
+
 #: Side length every width and height is snapped to. The largest common divisor
 #: of the seven aspect ratios the model card documents is 32 (2400 and 1696 are
 #: 75 and 53 times 32), so a multiple of 32 is the coarsest grid that leaves
@@ -250,8 +263,9 @@ class Settings:
     #: Prefix KV cache of the DiT. Saves a lot of work on a CPU host and is on by
     #: default in the pipeline as well.
     use_kv_cache: bool = True
-    #: Upper length of an accepted prompt.
-    max_prompt_chars: int = 4000
+    #: Upper length of an accepted prompt, in characters. Covers the long
+    #: rewritten prompt of the enhancer, not just the user's brief.
+    max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS
     #: CUDA only: share of the device memory the process may allocate. ``0``
     #: leaves torch's default (all of it). Set through
     #: ``IMAGEINT_IMAGE_GPU_UTILIZATION``, which the compose files fill from
@@ -352,7 +366,9 @@ def load_settings() -> Settings:
             "IMAGEINT_IMAGE_MAX_PIXELS", DEFAULT_MAX_PIXELS, MIN_SIDE * MIN_SIDE, 10**9
         ),
         use_kv_cache=_flag("IMAGEINT_IMAGE_KV_CACHE", True),
-        max_prompt_chars=_number("IMAGEINT_IMAGE_MAX_PROMPT_CHARS", 4000, 1, 100000),
+        max_prompt_chars=_number(
+            "IMAGEINT_IMAGE_MAX_PROMPT_CHARS", DEFAULT_MAX_PROMPT_CHARS, 1, 100000
+        ),
         gpu_utilization=_decimal("IMAGEINT_IMAGE_GPU_UTILIZATION", 0.0, 0.0, 1.0),
         stub_delay=_decimal("IMAGEINT_IMAGE_STUB_DELAY", 0.0, 0.0, 3600.0),
         cache_dir=_text("IMAGEINT_IMAGE_CACHE_DIR", ""),

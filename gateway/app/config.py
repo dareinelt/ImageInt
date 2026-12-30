@@ -175,7 +175,10 @@ class EnhancerSettings:
 
     url: str = ""
     token: str = ""
-    timeout: int = 900
+    #: Seconds the gateway waits for one enhancement. On a CPU the thinking
+    #: block alone can take several minutes; 1800 s leaves headroom above the
+    #: observed ~8 min for a short prompt.
+    timeout: int = 1800
     model: str = DEFAULT_ENHANCER_MODEL
     enabled: bool = True
     system_prompt_file: str = ""
@@ -216,7 +219,11 @@ class ImageSettings:
 
     url: str = ""
     token: str = ""
-    timeout: int = 1800
+    #: Seconds the gateway waits for one render. A full 2K canvas on a CPU host
+    #: takes tens of minutes (a 3:2 render measured ~35 min), so the old 1800 s
+    #: cut legitimate renders off while the image server was still working.
+    #: LLMInt polls the job status separately, so this is the only render cap.
+    timeout: int = 7200
     model: str = DEFAULT_IMAGE_MODEL
     #: Reported in ``GET /v1/config`` only -- the weight format is a property of
     #: the image server, which defaults to bf16 (``none``).
@@ -314,7 +321,7 @@ def load_settings() -> Settings:
         enhancer=EnhancerSettings(
             url=_text("IMAGEINT_PE_URL", DEFAULT_ENHANCER_URL).rstrip("/"),
             token=_text("IMAGEINT_PE_TOKEN"),
-            timeout=_number("IMAGEINT_PE_TIMEOUT", 900, 10, 7200),
+            timeout=_number("IMAGEINT_PE_TIMEOUT", 1800, 10, 7200),
             model=_text("IMAGEINT_PE_MODEL", DEFAULT_ENHANCER_MODEL),
             enabled=_flag("IMAGEINT_PE_ENABLED", True),
             system_prompt_file=_text("IMAGEINT_PE_SYSTEM_PROMPT_FILE"),
@@ -335,7 +342,7 @@ def load_settings() -> Settings:
         image=ImageSettings(
             url=_text("IMAGEINT_IMAGE_URL", DEFAULT_IMAGE_URL).rstrip("/"),
             token=_text("IMAGEINT_IMAGE_TOKEN"),
-            timeout=_number("IMAGEINT_IMAGE_TIMEOUT", 1800, 10, 14400),
+            timeout=_number("IMAGEINT_IMAGE_TIMEOUT", 7200, 10, 14400),
             model=image_model,
             quant=_text("IMAGEINT_IMAGE_QUANT", "none"),
             route=_image_route(_text("IMAGEINT_IMAGE_ROUTE", "images")),

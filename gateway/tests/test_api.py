@@ -219,6 +219,16 @@ def test_config_masks_the_token(client):
     assert body["image"]["route_path"] == "/v1/images/generations"
 
 
+def test_timeouts_cover_slow_cpu_runs(client):
+    """A 2K CPU render takes tens of minutes; the default cap must not cut it off."""
+
+    from app import config as config_module
+
+    body = client.get("/v1/config").json()
+    assert body["image"]["timeout"] == 7200
+    assert config_module.get_settings().enhancer.timeout == 1800
+
+
 def test_config_reports_the_chat_route_when_selected(client_factory):
     with client_factory(IMAGEINT_IMAGE_ROUTE="chat") as client:
         body = client.get("/v1/config").json()
@@ -298,6 +308,25 @@ def test_generation_sends_the_enhanced_prompt_to_the_image_model(client, fake):
     assert payload["size"] == "2528x1696"
     assert payload["num_inference_steps"] == 40
     assert payload["true_cfg_scale"] == 1.0
+
+
+def test_generation_forwards_an_enhanced_prompt_longer_than_the_user_limit(client, fake):
+    """IMAGEINT_MAX_PROMPT_CHARS bounds the user brief, not the rewritten prompt.
+
+    The enhancer routinely produces more than 4,000 characters; the gateway must
+    pass that prompt on intact instead of applying the user-prompt limit to it.
+    """
+
+    long_prompt = " ".join(["A detailed sentence about the scene."] * 150)
+    assert len(long_prompt) > 4000
+    fake.enhancer_answer = json.dumps(
+        {"rewritten_prompt": long_prompt, "wh_ratio": "3:2"}
+    )
+
+    response = client.post(GENERATE, json={"prompt": "Ein roter Panda im Schnee"})
+
+    assert response.status_code == 200, response.text
+    assert fake.image_requests[-1]["prompt"] == long_prompt
 
 
 def test_generation_can_skip_the_enhancer(client, fake):

@@ -479,6 +479,23 @@ def test_an_overlong_prompt_is_rejected():
     assert "32 Zeichen" in response.json()["error"]["message"]
 
 
+def test_an_enhanced_prompt_longer_than_4000_chars_is_accepted(client):
+    """The enhancer writes 400-500-word prompts, regularly over 4,000 chars.
+
+    The default limit has to cover that rewritten prompt; when it matched the
+    gateway's 4,000-character user-prompt limit, every dense image failed with
+    "Der Prompt ist länger als 4000 Zeichen.".
+    """
+
+    enhanced = " ".join(["A detailed sentence about the scene."] * 200)
+    assert len(enhanced) > 4000
+    response = client.post(
+        "/v1/images/generations", json={"prompt": enhanced, "size": "512x512"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"][0]["width"] == 512
+
+
 def test_a_broken_engine_is_reported_as_500_with_a_message():
     app = create_app(settings())
     broken = FailingEngine(settings())

@@ -113,7 +113,8 @@ services:
       # The repository id, because it is also what the enhancer container loads.
       IMAGEINT_PE_MODEL: ${IMAGEINT_PE_MODEL:-Qwen/Qwen-Image-2.1-PE-T2I}
       IMAGEINT_PE_TOKEN: ${IMAGEINT_PE_TOKEN:-}
-      IMAGEINT_PE_TIMEOUT: ${IMAGEINT_PE_TIMEOUT:-900}
+      # CPU thinking can take several minutes; 1800 s leaves headroom.
+      IMAGEINT_PE_TIMEOUT: ${IMAGEINT_PE_TIMEOUT:-1800}
       # false renders the user prompt verbatim: the mode for a host that cannot
       # keep the 19 GB enhancer and the image pipeline resident at once.
       IMAGEINT_PE_ENABLED: ${IMAGEINT_PE_ENABLED:-true}
@@ -133,7 +134,9 @@ services:
       # container through the same variable. bf16 is the default there.
       IMAGEINT_IMAGE_QUANT: ${IMAGEINT_IMAGE_QUANT:-none}
       IMAGEINT_IMAGE_TOKEN: ${IMAGEINT_IMAGE_TOKEN:-}
-      IMAGEINT_IMAGE_TIMEOUT: ${IMAGEINT_IMAGE_TIMEOUT:-1800}
+      # A full 2K render on CPU takes tens of minutes; 7200 s avoids cutting a
+      # running render off before the image server answers.
+      IMAGEINT_IMAGE_TIMEOUT: ${IMAGEINT_IMAGE_TIMEOUT:-7200}
       # The image server implements the OpenAI Images API on
       # /v1/images/generations. "chat" is a compatibility fallback for a
       # deployment that fronts a chat-completions image model instead.
@@ -212,6 +215,9 @@ services:
       # The enhancer emits a long structured prompt; 32k covers prompt plus
       # answer. Raising this costs KV cache memory.
       IMAGEINT_PE_CONTEXT: ${IMAGEINT_PE_CONTEXT:-32768}
+      # Longest user prompt the enhancer accepts, in characters. The gateway
+      # applies the same limit before it queues a job.
+      IMAGEINT_PE_MAX_PROMPT_CHARS: ${IMAGEINT_PE_MAX_PROMPT_CHARS:-4000}
       # Artificial delay of the stub engine, in seconds. Only meaningful with
       # IMAGEINT_PE_ENGINE=stub.
       IMAGEINT_PE_STUB_DELAY: ${IMAGEINT_PE_STUB_DELAY:-0}
@@ -292,6 +298,11 @@ services:
       IMAGEINT_IMAGE_TRUE_CFG_SCALE: ${IMAGEINT_IMAGE_TRUE_CFG_SCALE:-1.0}
       IMAGEINT_IMAGE_NEGATIVE_PROMPT: ${IMAGEINT_IMAGE_NEGATIVE_PROMPT:-}
       IMAGEINT_IMAGE_MAX_PIXELS: ${IMAGEINT_IMAGE_MAX_PIXELS:-4300800}
+      # Longest prompt the image server accepts, in characters. The enhancer
+      # sends the rewritten prompt (400-500 words and more for dense frames),
+      # so this has to cover the enhancer's long output; the gateway's
+      # IMAGEINT_MAX_PROMPT_CHARS limits the short user prompt separately.
+      IMAGEINT_IMAGE_MAX_PROMPT_CHARS: ${IMAGEINT_IMAGE_MAX_PROMPT_CHARS:-16000}
       # CUDA only: share of VRAM the pipeline may allocate. 0 disables the cap.
       # The left-hand name is what the server reads; the right-hand one is the
       # shared limit the .env file documents.
