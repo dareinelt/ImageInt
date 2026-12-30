@@ -90,8 +90,9 @@ VOLUME ["/models"]
 
 # Loading the weights takes minutes and /health answers 503 for exactly that
 # window. Accepting 503 keeps Docker from restarting a container that is simply
-# still loading; readiness is what /health reports to the gateway.
-HEALTHCHECK --interval=30s --timeout=10s --start-period=1800s --retries=5 \
-    CMD python -c "import http.client,sys; c=http.client.HTTPConnection('127.0.0.1',8000,timeout=8); c.request('GET','/health'); sys.exit(0 if c.getresponse().status in (200,503) else 1)"
+# still loading; readiness is what /health reports to the gateway. The generous
+# timeout covers a saturated CPU while another request renders.
+HEALTHCHECK --interval=30s --timeout=20s --start-period=1800s --retries=5 \
+    CMD python -c "import http.client,sys; c=http.client.HTTPConnection('127.0.0.1',8000,timeout=15); c.request('GET','/health'); sys.exit(0 if c.getresponse().status in (200,503) else 1)"
 
 CMD ["python", "-m", "image_server"]
