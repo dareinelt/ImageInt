@@ -99,6 +99,8 @@ class FakeVllm:
         self.enhancer_headers: list = []
         #: Hosts that were asked to start a lazy load through ``/v1/warmup``.
         self.warmups: list = []
+        #: Models selected through ``POST /v1/models/select``.
+        self.selected_models: list = []
         #: Answer of ``POST /v1/warmup``; 202 is what the image server returns
         #: while the load runs, 404 is what any other server returns.
         self.warmup_status = 202
@@ -114,6 +116,7 @@ class FakeVllm:
         self.image_headers.clear()
         self.enhancer_headers.clear()
         self.warmups.clear()
+        self.selected_models.clear()
 
     # -- responses --------------------------------------------------------- #
 
@@ -202,6 +205,23 @@ class FakeVllm:
         if path == "/v1/warmup":
             self.warmups.append(host)
             return httpx.Response(self.warmup_status, json={"ok": True, "state": "loading"})
+
+        if path == "/v1/models/select":
+            payload = json.loads(request.content.decode("utf-8"))
+            model = str(payload.get("model") or "")
+            self.selected_models.append(model)
+            return httpx.Response(
+                202,
+                json={
+                    "ok": True,
+                    "model": model,
+                    "active_model": model,
+                    "state": "loading",
+                    "ready": False,
+                    "loading": True,
+                    "message": f"Das Modell {model} wird geladen.",
+                },
+            )
 
         if path == "/v1/chat/completions" and host == ENHANCER_HOST:
             self.enhancer_requests.append(json.loads(request.content.decode("utf-8")))

@@ -769,7 +769,8 @@ class TransformersEngine(BaseEngine):
 
         def run() -> None:
             try:
-                with torch.inference_mode():
+                # no_grad for the same optimum-quanto/int4 reason as image_server.
+                with torch.no_grad():
                     model.generate(**kwargs)
             except BaseException as exc:  # noqa: BLE001 - re-raised below
                 failure.append(exc)

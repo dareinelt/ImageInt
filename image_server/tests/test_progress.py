@@ -226,6 +226,46 @@ def test_symlinked_blobs_are_not_counted_twice(tmp_path):
     assert tracker.snapshot()["bytes_downloaded"] == 100
 
 
+def test_a_shared_blob_store_symlink_is_counted(tmp_path):
+    """huggingface_hub >=2.x stores blobs centrally and links them from the repo.
+
+    The per-repo ``blobs/`` entry is then a symlink whose name is the git OID
+    and whose target basename is the LFS sha256; the bytes live in the shared
+    store. The old scanner skipped symlinks and made the progress bar reset at
+    every completed shard.
+    """
+
+    directory = blobs_dir(tmp_path)
+    shared = tmp_path / "blobs" / "4d"
+    shared.mkdir(parents=True)
+    target = shared / ("a" * 64)
+    target.write_bytes(b"x" * 300)
+    try:
+        (directory / ("b" * 40)).symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks sind auf diesem System nicht verfügbar.")
+
+    api = FakeApi(
+        [
+            sibling(
+                "model.safetensors",
+                300,
+                blob_id="b" * 40,
+                lfs={"sha256": "a" * 64, "size": 300, "pointerSize": 134},
+            )
+        ]
+    )
+    tracker = tracker_for(tmp_path, api)
+    tracker._read_model_info()
+    tracker._sample()
+
+    snapshot = tracker.snapshot()
+    assert snapshot["bytes_downloaded"] == 300
+    assert snapshot["percent"] == 100.0
+    assert snapshot["files_downloaded"] == 1
+    assert snapshot["current_file"] == "model.safetensors"
+
+
 def test_a_blob_counts_once_although_an_attempt_was_interrupted(tmp_path):
     directory = blobs_dir(tmp_path)
     write_blob(directory, "abc", 100)

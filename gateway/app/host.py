@@ -205,6 +205,20 @@ def _cpuinfo_flags() -> str:
     return f" {raw} "
 
 
+def cpu_model() -> str:
+    """Human-readable CPU model, so benchmark runs can be tied to hardware."""
+
+    try:
+        for line in Path("/proc/cpuinfo").read_text(errors="ignore").splitlines():
+            if line.lower().startswith("model name"):
+                value = line.partition(":")[2].strip()
+                if value:
+                    return value
+    except OSError:
+        pass
+    return platform.processor() or platform.machine() or ""
+
+
 def _has_feature(flag: str) -> Optional[bool]:
     """``True``/``False`` on x86-64, ``None`` when the question does not apply."""
 
@@ -369,6 +383,7 @@ def inspect() -> dict:
 
     return {
         "cores": cores,
+        "cpu_model": cpu_model(),
         "memory_gb": round(memory_gb, 1) if memory_gb else None,
         # Informational: the gateway itself is capped on purpose and that cap
         # says nothing about the machine the models run on.

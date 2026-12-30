@@ -211,6 +211,13 @@ Die wirksame Konfiguration. Tokens werden maskiert ausgegeben.
   "image": {
     "url": "http://image:8000",
     "model": "Qwen/Qwen-Image-2.1",
+    "configured_model": "Qwen/Qwen-Image-2.1",
+    "active_model": "Qwen/Qwen-Image-2.1",
+    "models": [
+      {"id": "Qwen/Qwen-Image-2.1", "label": "Qwen-Image-2.1", "steps": 40,
+       "quant": "none", "default": true, "active": true}
+    ],
+    "cuda_gpu": false,
     "quant": "none",
     "route": "images",
     "route_path": "/v1/images/generations",
@@ -256,9 +263,56 @@ das noch".
     "image":    {"url": "http://image:8000", "model": "Qwen/Qwen-Image-2.1",
                  "state": "loading", "ready": false, "http": 503,
                  "message": "Modell wird geladen …", "role": "image-generation"}
+  },
+  "image": {
+    "active": "Qwen/Qwen-Image-2.1",
+    "default": "Qwen/Qwen-Image-2.1",
+    "cuda_gpu": true,
+    "cpu_offload": true,
+    "available": [
+      {"id": "Qwen/Qwen-Image-2.1", "label": "Qwen-Image-2.1", "steps": 40,
+       "true_cfg_scale": 1.0, "quant": "none", "default": true, "active": true},
+      {"id": "Qwen/Qwen-Image-2.1-Turbo", "label": "Qwen-Image-2.1-Turbo",
+       "steps": 8, "true_cfg_scale": 1.0, "quant": "int4",
+       "default": false, "active": false}
+    ]
   }
 }
 ```
+
+`image.available` listet nur Modelle, die der Bildserver tatsächlich anbietet:
+**Qwen/Qwen-Image-2.1-Turbo** erscheint ausschließlich, wenn der Bildserver eine
+CUDA-GPU erkannt hat (`cuda_gpu: true`). Auf einem CPU-Host fehlt der Eintrag.
+
+### `POST /v1/models/select`
+
+Wählt das Bildmodell global für alle Nutzer. Der Bildserver entlädt das aktuelle
+Checkpoint und lädt das neue im Hintergrund; `/v1/ready` antwortet währenddessen
+503 mit dem neuen Modellnamen und Download-Fortschritt.
+
+```bash
+curl -s -X POST localhost:8080/v1/models/select \
+  -H 'X-Auth-Token: <token>' -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen-Image-2.1-Turbo"}'
+```
+
+```json
+{"ok": true, "model": "Qwen/Qwen-Image-2.1-Turbo",
+ "active_model": "Qwen/Qwen-Image-2.1-Turbo",
+ "state": "loading", "ready": false, "loading": true,
+ "cuda_gpu": true, "quant": "int4",
+ "message": "Das Bildmodell Qwen/Qwen-Image-2.1-Turbo wird geladen."}
+```
+
+Ohne erkannte CUDA-GPU lehnt der Gateway Turbo mit HTTP 400 und
+`error: "cuda_required"` ab; ein unbekannter Modellname mit `unknown_model`.
+Für den CPU-Testbetrieb kann der Betreiber das ausdrücklich über
+`IMAGEINT_IMAGE_TURBO_ALLOW_CPU=true` freischalten; dann läuft Turbo in Q4 auf
+der CPU (ohne CUDA-CPU-Offloading).
+Qwen-Image-2.1-Turbo wird als Q4 bereitgestellt (DiT und Text-Encoder int4 über
+`IMAGEINT_IMAGE_TURBO_QUANT=int4`), nutzt den gespeicherten 8-Schritt-Zeitplan
+und aktiviert auf der CUDA-GPU automatisch CPU-Offloading über
+`IMAGEINT_IMAGE_CPU_OFFLOAD=auto`, dimensioniert für 8 GB VRAM.
 
 ### `GET /v1/ratios`
 
@@ -556,7 +610,8 @@ und implementiert die OpenAI Images API, damit der Gateway unverändert bleibt.
 |---|---|---|
 | `GET` | `/` | Banner mit Engine, Modell, dtype, device |
 | `GET` | `/health` | 200 bereit / 503 lädt / 500 Fehler |
-| `GET` | `/v1/models` | Modell-IDs |
+| `GET` | `/v1/models` | wählbare Modell-IDs, aktives Modell zuerst, mit `quant`/`steps` |
+| `POST` | `/v1/models/select` | Checkpoint wechseln (200 bereit / 202 lädt; Turbo nur mit CUDA-GPU) |
 | `POST` | `/v1/warmup` | Laden starten, ohne zu rendern (202) |
 | `POST` | `/v1/images/generations` | rendern |
 

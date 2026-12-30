@@ -2,7 +2,11 @@
 
 Bilderzeugung als eigener Dienst für den LLMInt-Chat. ImageInt stellt
 **Qwen-Image-2.1** hinter einer kleinen HTTP-API bereit, die das jeweils laufende
-Text-LLM in LLMInt als Tool `generate_image` aufruft.
+Text-LLM in LLMInt als Tool `generate_image` aufruft. Auf einem Host mit
+erkannter **CUDA-GPU** kommt **Qwen-Image-2.1-Turbo** als zweites, global
+wählbares Modell hinzu: 8 gespeicherte Denoising-Schritte, Q4 (int4) für DiT
+**und** Text-Encoder und automatisches CPU-Offloading für ein 8-GB-VRAM-Budget.
+Auf reinen CPU-Hosts wird Turbo nicht angeboten.
 
 ImageInt ist nach dem Vorbild von [SpeechInt](https://github.com/dareinelt/SpeechInt)
 gebaut und **ersetzt die Integrationen von ComfyUI und AUTOMATIC1111**. Die
@@ -15,9 +19,15 @@ LLMInt (Text-LLM)
    ▼
 ImageInt gateway  ──►  Prompt-Enhancer (Qwen-Image-2.1-PE-T2I, transformers, CPU)
    │                └►  Bildmodell    (Qwen-Image-2.1, diffusers + transformers, CPU)
+   │                      └► Qwen-Image-2.1-Turbo (Q4, 8 Schritte, nur mit CUDA-GPU,
+   │                          automatisches CPU-Offloading für 8 GB VRAM)
    ▼
 fertiges Bild + Job-URL  ──►  Chat  (und optional per E-Mail benachrichtigt)
 ```
+
+Das Bildmodell wird im Adminbereich von LLMInt **für alle Nutzer** gewählt
+(`POST /v1/models/select`); der Gateway und der Bildserver wechseln das
+Checkpoint im Hintergrund und melden währenddessen den gewohnten Ladefortschritt.
 
 ---
 
@@ -265,6 +275,11 @@ sich dort anpassen.
 > **Hinweis zu int4.** `IMAGEINT_IMAGE_QUANT=int4` halbiert den Bedarf erneut
 > (~9 GB) und ist für einen Testhost oder ein sehr kleines Modell gedacht. Der
 > Qualitätsverlust ist sichtbar; für den Produktivbetrieb ist int8 die Grenze.
+> **Qwen-Image-2.1-Turbo** wird dagegen bewusst als Q4 (int4) für DiT und
+> Text-Encoder bereitgestellt (`IMAGEINT_IMAGE_TURBO_QUANT=int4`, VAE bleibt
+> bf16). Es wird nur bei erkannter CUDA-GPU angeboten und rechnet mit
+> automatischem CPU-Offloading (`IMAGEINT_IMAGE_CPU_OFFLOAD=auto`) im
+> 8-GB-VRAM-Budget: immer nur die gerade aktive Komponente liegt auf der GPU.
 > Für Tests auf einem Entwicklungsrechner ist `IMAGEINT_IMAGE_ENGINE=stub` die
 > bessere Wahl, weil es gar keine Gewichte lädt.
 
@@ -280,6 +295,8 @@ Betriebsart. Wichtig für die Laufzeit:
 | `IMAGEINT_IMAGE_STEPS` | 40 ist dokumentiert; 20 halbiert die Zeit bei sichtbarer Einbuße |
 | `IMAGEINT_IMAGE_TRUE_CFG_SCALE` | 1.0 ist der Standard (ohne Guidance). > 1.0 verdoppelt die Rechenzeit fast, weil die Pipeline zweimal pro Schritt läuft |
 | `IMAGEINT_IMAGE_QUANT` | int8 halbiert Speicher **und** beschleunigt auf einer CPU spürbar |
+| `IMAGEINT_IMAGE_TURBO_QUANT` | Q4 (int4) für DiT und Text-Encoder des Turbo-Checkpoints; Standard `int4` |
+| `IMAGEINT_IMAGE_CPU_OFFLOAD` | `auto` aktiviert CPU-Offloading automatisch auf erkannter CUDA-GPU (8-GB-VRAM-Profil) |
 | `IMAGEINT_IMAGE_CPU_THREADS` | 0 = ein Thread pro Kern, auf der 8-Kern-Referenz richtig |
 | `IMAGEINT_IMAGE_KV_CACHE` | Prefix-Cache des DiT, spart viel Wiederholung bei mehreren Bildern |
 | `IMAGEINT_IMAGE_MAX_PIXELS` | kleinere Fläche = quadratisch weniger Rechenzeit |
@@ -315,8 +332,21 @@ setzt `IMAGEINT_IMAGE_DEVICE=cuda` bzw. `IMAGEINT_PE_DEVICE=cuda` und reicht die
 GPUs durch. Auf einem CUDA-Host entfällt der AVX2-Teil der Anforderung;
 `GET /v1/config` meldet ihn als `"entfällt"`. Das VRAM-Budget steht in den
 Kommentaren des Override-Files
-(Enhancer ~19 GB, Bildmodell ~33 GB in bf16, also nicht auf eine 24-GB-Karte
-gleichzeitig).
+(Enhancer ~19 GB, Bildmodell ~33 GB in bf16).
+
+**Qwen-Image-2.1-Turbo (8-GB-VRAM-Baseline).** Erkennt der Bildserver eine
+CUDA-GPU, bietet er zusätzlich `Qwen/Qwen-Image-2.1-Turbo` an
+(`GET /v1/models`, `GET /health` → `available_models`/`cuda_gpu`). Turbo läuft
+in Q4: DiT und Text-Encoder werden über `optimum-quanto` auf int4 quantisiert
+(~4 GB + ~4,5 GB), die VAE bleibt bf16 (~1,35 GB). `IMAGEINT_IMAGE_CPU_OFFLOAD=auto`
+aktiviert automatisch `enable_model_cpu_offload()`: nacheinander liegt nur die
+gerade rechnende Komponente auf der GPU, der Rest im System-RAM. Damit passt der
+Turbo-Betrieb auf eine **8-GB-Grafikkarte**. Ohne erkannte CUDA-GPU wird Turbo
+weder angeboten noch angenommen (`cuda_required`). Für Tests auf einem
+CPU-Host lässt sich das ausdrücklich mit
+`IMAGEINT_IMAGE_TURBO_ALLOW_CPU=true` freischalten (Q4 auf der CPU, ohne
+CUDA-Offloading); ohne diese Option bleibt die Regel „Turbo nur mit CUDA-GPU"
+aktiv.
 
 ---
 
@@ -372,7 +402,8 @@ docker compose restart image
 Die häufigsten Ursachen sind ein zu kleines `mem_limit` (bf16 braucht ~33 GB,
 siehe Speicherbudget oben) und `IMAGEINT_IMAGE_QUANT=int8|int4` auf einem
 `diffusers`, das die Quantisierungskonfiguration anders erwartet — int8/int4
-brauchen `diffusers>=0.41.0` und `optimum-quanto`, beides steht in
+sowie der gespeicherte 8-Schritt-Zeitplan von Turbo brauchen
+`diffusers>=0.42.0` und `optimum-quanto`, beides steht in
 `image_server/requirements.txt`.
 
 Bei beiden Modellservern ist `ImportError: Qwen3VLVideoProcessor requires the
@@ -410,7 +441,8 @@ Beispielen: [`docs/api.md`](docs/api.md).
 | `GET` | `/v1/ready` | Bereitschaft, unauthentifiziert (200/503) |
 | `GET` | `/v1/health` | Bereitschaft, authentifiziert |
 | `GET` | `/v1/config` | wirksame Konfiguration, Tokens maskiert |
-| `GET` | `/v1/models` | beide Modellserver und ihr Zustand |
+| `GET` | `/v1/models` | beide Modellserver, ihr Zustand und die wählbaren Bildmodelle |
+| `POST` | `/v1/models/select` | globales Bildmodell wählen (z. B. Qwen-Image-2.1-Turbo, nur CUDA) |
 | `GET` | `/v1/ratios` | Leinwand-Tabelle der Modellkarte |
 | `POST` | `/v1/enhance` | nur der Enhancer (Debug/Admin-Test) |
 | `POST` | `/v1/images/generations` | **das Bild erzeugen** |

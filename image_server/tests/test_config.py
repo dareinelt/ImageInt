@@ -32,10 +32,14 @@ def test_documented_defaults():
     assert settings.model == "Qwen/Qwen-Image-2.1"
     assert settings.engine == "diffusers"
     assert settings.device == "cpu"
+    assert settings.cuda_gpu is False
     # bf16 replaces the earlier Q4_K_M requirement: Q4 was a vLLM-omni/GGUF
     # feature, and vLLM-omni cannot serve this model on a CPU.
     assert settings.dtype == "bfloat16"
     assert settings.quant == "none"
+    assert settings.turbo_quant == "int4"
+    assert settings.cpu_offload == "auto"
+    assert settings.use_cpu_offload is False
     assert settings.steps == 40
     # The model card states Qwen-Image-2.1 is meant to be sampled without
     # guidance, so the default is 1.0 and not 4.0.
@@ -44,6 +48,67 @@ def test_documented_defaults():
     assert settings.preload is True
     assert settings.port == 8000
     assert settings.auth_required is False
+
+
+def test_available_models_hide_turbo_without_cuda():
+    assert config.available_models("Qwen/Qwen-Image-2.1", cuda_gpu=False) == (
+        "Qwen/Qwen-Image-2.1",
+    )
+    assert config.available_models("Qwen/Qwen-Image-2.1", cuda_gpu=True) == (
+        "Qwen/Qwen-Image-2.1",
+        "Qwen/Qwen-Image-2.1-Turbo",
+    )
+
+
+def test_turbo_can_be_opted_in_for_the_cpu_test_mode():
+    assert "Qwen/Qwen-Image-2.1-Turbo" not in config.available_models(
+        "Qwen/Qwen-Image-2.1", cuda_gpu=False
+    )
+    assert config.available_models(
+        "Qwen/Qwen-Image-2.1", cuda_gpu=False, allow_cpu_turbo=True
+    ) == ("Qwen/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1-Turbo")
+
+
+def test_a_custom_configured_model_stays_available():
+    ids = config.available_models("other/checkpoint", cuda_gpu=False)
+    assert "Qwen/Qwen-Image-2.1" in ids
+    assert "other/checkpoint" in ids
+    assert "Qwen/Qwen-Image-2.1-Turbo" not in ids
+
+
+def test_turbo_is_q4_and_uses_its_stored_eight_step_schedule():
+    settings = config.Settings(
+        model=config.TURBO_MODEL,
+        device="cuda",
+        cuda_gpu=True,
+    )
+    assert settings.steps_for(config.TURBO_MODEL) == 8
+    assert settings.quant_for(config.TURBO_MODEL) == "int4"
+    assert settings.quant_for(config.DEFAULT_MODEL) == "none"
+    assert settings.use_cpu_offload is True
+
+
+def test_configured_turbo_defaults_to_eight_steps(monkeypatch):
+    monkeypatch.setenv("IMAGEINT_IMAGE_MODEL", config.TURBO_MODEL)
+    settings = config.load_settings()
+    assert settings.steps == 8
+
+
+@pytest.mark.parametrize(
+    "mode,device,cuda,expected",
+    [
+        ("auto", "cuda", True, True),
+        ("auto", "cpu", False, False),
+        ("off", "cuda", True, False),
+        ("on", "cuda", False, True),
+        ("on", "cpu", False, False),
+    ],
+)
+def test_cpu_offload_auto_targets_the_8gb_cuda_baseline(mode, device, cuda, expected):
+    settings = config.Settings(
+        device=device, cuda_gpu=cuda, cpu_offload=mode
+    )
+    assert settings.use_cpu_offload is expected
 
 
 def test_documented_sizes_are_on_the_patch_grid_and_within_budget():
@@ -63,6 +128,8 @@ def test_documented_sizes_are_on_the_patch_grid_and_within_budget():
         ("IMAGEINT_IMAGE_DTYPE", "float32", "dtype", "float32"),
         ("IMAGEINT_IMAGE_DEVICE", "cuda", "device", "cuda"),
         ("IMAGEINT_IMAGE_QUANT", "int4", "quant", "int4"),
+        ("IMAGEINT_IMAGE_TURBO_QUANT", "int8", "turbo_quant", "int8"),
+        ("IMAGEINT_IMAGE_CPU_OFFLOAD", "off", "cpu_offload", "off"),
         ("IMAGEINT_IMAGE_ENGINE", "stub", "engine", "stub"),
         ("IMAGEINT_IMAGE_TOKEN", "s3cret", "token", "s3cret"),
         ("IMAGEINT_IMAGE_NEGATIVE_PROMPT", "blurry", "negative_prompt", "blurry"),

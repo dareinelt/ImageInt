@@ -246,11 +246,45 @@ class DownloadProgress:
         root = self._cache_dir or _HF_HUB_CACHE
         return Path(root) / ("models--" + self.repo_id.replace("/", "--")) / "blobs"
 
+    def _blob_entry(self, entry: os.DirEntry) -> Optional[tuple[list[str], str, int, bool, float]]:
+        """Read one ``blobs/`` entry in either cache layout.
+
+        Older huggingface_hub releases store the object directly as
+        ``blobs/<sha>`` (or ``<sha>.<random>.incomplete`` while downloading).
+        Newer releases keep one shared blob store (``<cache>/blobs/<xx>/<sha>``)
+        and link every repository blob to it; those links carry the git OID as
+        link name and the LFS sha256 as the target basename. Both spellings name
+        the same blob for the total, so the candidates are returned together.
+        Returns ``(candidate_names, name, size, complete, mtime)`` or ``None``.
+        """
+
+        try:
+            if entry.is_symlink():
+                if not entry.is_file():
+                    return None
+                stat = entry.stat()  # follows the link to the shared blob
+                target = ""
+                try:
+                    target = os.path.basename(os.path.realpath(entry.path))
+                except OSError:
+                    pass
+                candidates = [entry.name] + ([target] if target else [])
+                return candidates, entry.name, stat.st_size, True, stat.st_mtime
+            if not entry.is_file(follow_symlinks=False):
+                return None
+            stat = entry.stat(follow_symlinks=False)
+        except OSError:
+            return None
+
+        name = entry.name
+        return [name], name, stat.st_size, not name.endswith(".incomplete"), stat.st_mtime
+
     def _scan(self) -> tuple[int, int, Optional[str]]:
         """Return ``(bytes_on_disk, complete_files, newest_file_name)``.
 
         Only blobs the Hub listed for the requested revision are counted, and a
-        blob is counted once no matter how many attempts left files behind.
+        blob is counted once no matter how many attempts left files behind or
+        whether the repository links to the shared blob store.
         """
 
         try:
@@ -260,34 +294,35 @@ class DownloadProgress:
 
         known = self._blob_names
         # ``cache blob key -> [(name, size, complete, mtime)]``. Without a map
-        # (Hub unreachable, older ``huggingface_hub``) every file stands for
-        # itself: there is nothing to filter or deduplicate against.
+        # (Hub unreachable, older ``huggingface_hub``) files are grouped by
+        # their canonical blob name so an interrupted attempt and a symlink to
+        # the same object still count once.
         per_blob: dict[str, list[tuple[str, int, bool, float]]] = {}
 
         for entry in entries:
-            try:
-                if entry.is_symlink() or not entry.is_file():
-                    continue
-                stat = entry.stat()
-            except OSError:
-                continue
-
             name = entry.name
             if name.endswith(".lock"):
                 continue
+            parsed = self._blob_entry(entry)
+            if parsed is None:
+                continue
+            candidates, name, size, complete, mtime = parsed
 
-            key = name
+            expanded: list[str] = []
+            for candidate in candidates:
+                expanded.extend(_blob_keys(candidate))
+
             if known:
-                key = next((k for k in _blob_keys(name) if k in known), "")
+                key = next((item for item in expanded if item in known), "")
                 if not key:
                     # A blob of another revision or of a repository that no
                     # longer matches the configured one. It is on disk, but it
                     # is not part of this download.
                     continue
+            else:
+                key = expanded[-1] if expanded else name
 
-            per_blob.setdefault(key, []).append(
-                (name, stat.st_size, not name.endswith(".incomplete"), stat.st_mtime)
-            )
+            per_blob.setdefault(key, []).append((name, size, complete, mtime))
 
         total = 0
         complete = 0

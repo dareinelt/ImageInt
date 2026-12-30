@@ -54,11 +54,14 @@ async def run_generation(job: Job, settings: Settings, store: ImageStore) -> Non
         job.seed = seed
         job.stage = "rendering"
 
+        model = str(request.get("model") or "").strip() or settings.image.model
+        job.model = model
         payload = vllm.build_image_payload(
             settings.image,
             prompt,
             width,
             height,
+            model=model,
             negative_prompt=negative_prompt,
             steps=int(request.get("steps") or 0) or None,
             seed=seed,

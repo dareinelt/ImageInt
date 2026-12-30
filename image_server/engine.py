@@ -18,6 +18,7 @@ CPU, and the pipeline object is not safe to call from two threads at once.
 
 from __future__ import annotations
 
+import gc
 import io
 import logging
 import random
@@ -26,7 +27,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from .config import Settings
+from .config import TURBO_MODEL, Settings, available_models
 from .progress import DownloadProgress
 
 log = logging.getLogger("imageint.image.engine")
@@ -34,6 +35,24 @@ log = logging.getLogger("imageint.image.engine")
 
 class EngineError(RuntimeError):
     """Raised when the engine cannot load or cannot render."""
+
+
+def _cuda_device_info(settings: Settings) -> dict:
+    """Name and total VRAM of the CUDA device, when one is in use."""
+
+    if not settings.cuda_gpu:
+        return {}
+    try:
+        import torch
+
+        props = torch.cuda.get_device_properties(0)
+        memory = getattr(props, "total_memory", 0) or 0
+        info = {"gpu_name": str(getattr(props, "name", "") or "")}
+        if memory:
+            info["gpu_memory_gb"] = round(float(memory) / (1024**3), 1)
+        return info
+    except Exception:  # noqa: BLE001 - informational only
+        return {}
 
 
 @dataclass(frozen=True)
@@ -65,6 +84,9 @@ class BaseEngine:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        #: Currently selected model. Starts at the configured checkpoint and
+        #: changes when the admin selects another catalog model.
+        self.model = settings.model
         self._load_lock = threading.Lock()
         self._render_lock = threading.Lock()
         # idle -> loading -> ready | error. Read without the lock from the
@@ -80,6 +102,9 @@ class BaseEngine:
         """The download tracker for this engine, or ``None`` when it downloads nothing."""
 
         return None
+
+    def _unload(self) -> None:
+        """Release model-specific state before loading another checkpoint."""
 
     # -- lifecycle --------------------------------------------------------- #
 
@@ -110,35 +135,81 @@ class BaseEngine:
         with self._load_lock:
             if self._state == "ready":
                 return
-            self._state = "loading"
-            self._error = ""
-            started = time.monotonic()
-            log.info("[image] loading %s on %s", self.settings.model, self.settings.device)
+            self._load_current()
+
+    def _load_current(self) -> None:
+        """Run the actual load for ``self.model``; caller holds ``_load_lock``."""
+
+        self._state = "loading"
+        self._error = ""
+        started = time.monotonic()
+        log.info("[image] loading %s on %s", self.model, self.settings.device)
+        if self._progress is not None:
+            self._progress.start()
+        try:
+            self._load()
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
             if self._progress is not None:
-                self._progress.start()
-            try:
-                self._load()
-            except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-                if self._progress is not None:
-                    self._progress.stop()
-                self._state = "error"
-                self._error = f"{type(exc).__name__}: {exc}"
-                log.exception("[image] loading %s failed", self.settings.model)
+                self._progress.stop()
+            self._state = "error"
+            self._error = f"{type(exc).__name__}: {exc}"
+            log.exception("[image] loading %s failed", self.model)
+            return
+        if self._progress is not None:
+            self._progress.finish()
+        self._load_seconds = time.monotonic() - started
+        self._loaded_at = time.time()
+        self._state = "ready"
+        log.info("[image] %s ready after %.1f s", self.model, self._load_seconds)
+
+    def select_model(self, model: str) -> dict:
+        """Switch to another catalog model.
+
+        The switch runs in a background thread: the image server only ever
+        holds one checkpoint in memory, so a selection unloads the current
+        pipeline and loads the new weights. ``/health`` answers 503 with the
+        new model id and download progress while that happens.
+        """
+
+        model = (model or "").strip()
+        if not model:
+            raise EngineError("Es wurde kein Modellname übergeben.")
+        if model == self.model and self._state in ("ready", "loading"):
+            return self.status()
+
+        self.model = model
+        self._state = "loading"
+        self._error = ""
+        snapshot = self.status()
+        thread = threading.Thread(
+            target=self._switch_to,
+            args=(model,),
+            name="imageint-image-switch",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        return snapshot
+
+    def _switch_to(self, model: str) -> None:
+        with self._load_lock:
+            if model != self.model:
+                # A newer selection superseded this one while it was queued.
                 return
-            if self._progress is not None:
-                self._progress.finish()
-            self._load_seconds = time.monotonic() - started
-            self._loaded_at = time.time()
-            self._state = "ready"
-            log.info(
-                "[image] %s ready after %.1f s", self.settings.model, self._load_seconds
-            )
+            with self._render_lock:
+                if model != self.model:
+                    return
+                self._unload()
+                self._progress = self._make_progress()
+                self._load_current()
 
     # -- rendering --------------------------------------------------------- #
 
     def generate(self, request: RenderRequest) -> tuple[bytes, dict]:
         """Render one picture and return ``(png_bytes, meta)``."""
 
+        if self._state == "loading":
+            raise EngineError("Das Bildmodell wird noch geladen.")
         self.ensure_loaded()
         if self._state != "ready":
             raise EngineError(self._error or "Das Bildmodell ist nicht geladen.")
@@ -164,10 +235,19 @@ class BaseEngine:
     def status(self) -> dict:
         status = {
             "engine": self.name,
-            "model": self.settings.model,
+            "model": self.model,
+            "available_models": list(
+                available_models(
+                    self.settings.model,
+                    self.settings.cuda_gpu,
+                    self.settings.allow_cpu_turbo,
+                )
+            ),
+            "cuda_gpu": self.settings.cuda_gpu,
+            "cpu_offload": self.settings.use_cpu_offload,
             "device": self.settings.device,
             "dtype": self.settings.dtype,
-            "quant": self.settings.quant,
+            "quant": self.settings.quant_for(self.model),
             "gpu_utilization": self.settings.gpu_utilization,
             "state": self._state,
             "loaded": self._state == "ready",
@@ -176,6 +256,7 @@ class BaseEngine:
             "load_seconds": round(self._load_seconds, 1),
             "loaded_at": self._loaded_at,
         }
+        status.update(_cuda_device_info(self.settings))
         progress = self._progress.snapshot() if self._progress is not None else {}
         if progress:
             status["progress"] = progress
@@ -190,7 +271,7 @@ class BaseEngine:
 
 
 class DiffusersEngine(BaseEngine):
-    """Qwen-Image-2.1 through diffusers + transformers."""
+    """Qwen-Image-2.1 (or Turbo) through diffusers + transformers."""
 
     name = "diffusers"
 
@@ -200,7 +281,7 @@ class DiffusersEngine(BaseEngine):
 
     def _make_progress(self) -> Optional[DownloadProgress]:
         return DownloadProgress(
-            self.settings.model,
+            self.model,
             cache_dir=self.settings.cache_dir,
             revision=self.settings.revision,
         )
@@ -216,6 +297,12 @@ class DiffusersEngine(BaseEngine):
         return torch
 
     def _load(self) -> None:
+        if self.model == TURBO_MODEL and not self.settings.turbo_available:
+            raise EngineError(
+                "Qwen-Image-2.1-Turbo wird nur mit erkannter CUDA-GPU bereitgestellt. "
+                "Auf diesem Host fehlt eine nutzbare CUDA-GPU "
+                "(IMAGEINT_IMAGE_TURBO_ALLOW_CPU=true aktiviert den CPU-Testbetrieb)."
+            )
         torch = self._torch()
         try:
             import diffusers
@@ -226,7 +313,7 @@ class DiffusersEngine(BaseEngine):
         if pipeline_cls is None:
             raise EngineError(
                 "Diese diffusers-Version kennt QwenImage21Pipeline nicht. "
-                "Qwen-Image-2.1 braucht diffusers>=0.41.0."
+                "Qwen-Image-2.1 und Qwen-Image-2.1-Turbo brauchen diffusers>=0.42.0."
             )
 
         if self.settings.cpu_threads:
@@ -249,15 +336,40 @@ class DiffusersEngine(BaseEngine):
         if quant_config is not None:
             kwargs["quantization_config"] = quant_config
 
-        self._pipe = pipeline_cls.from_pretrained(self.settings.model, **kwargs)
-        self._pipe.to(self.settings.device)
+        self._pipe = pipeline_cls.from_pretrained(self.model, **kwargs)
+        if self.settings.device == "cuda" and self.settings.use_cpu_offload:
+            # The Turbo profile is dimensioned for 8 GB VRAM. Model CPU
+            # offloading keeps only the currently executing component (DiT or
+            # text encoder, both Q4) on the GPU and parks the others in system
+            # RAM, so the whole pipeline never has to fit into VRAM at once.
+            enable_offload = getattr(self._pipe, "enable_model_cpu_offload", None)
+            if not callable(enable_offload):
+                raise EngineError(
+                    "CPU-Offloading ist mit dieser diffusers-Pipeline nicht möglich; "
+                    "IMAGEINT_IMAGE_CPU_OFFLOAD=off würde den 8-GB-VRAM-Betrieb verlassen."
+                )
+            enable_offload()
+            log.info("[image] CPU-Offloading automatisch aktiviert (VRAM-Budget 8 GB).")
+        else:
+            self._pipe.to(self.settings.device)
         # The progress bar writes to stderr and the gateway never reads it.
         self._pipe.set_progress_bar_config(disable=True)
 
-    def close(self) -> None:
+    def _unload(self) -> None:
         # bf16 weights are tens of gigabytes; dropping the reference is the
-        # fastest way to hand the memory back on shutdown.
+        # fastest way to hand the memory back before another model is loaded.
         self._pipe = None
+        gc.collect()
+        if self.settings.device == "cuda":
+            try:
+                torch = self._torch()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001 - best effort on the GPU path
+                pass
+
+    def close(self) -> None:
+        self._unload()
         super().close()
 
     def _limit_device_memory(self, torch) -> None:
@@ -285,16 +397,19 @@ class DiffusersEngine(BaseEngine):
         log.info("[image] VRAM-Grenze: %.0f %% von Gerät %d.", fraction * 100, device)
 
     def _quantization_config(self, diffusers):
-        """Translate ``IMAGEINT_IMAGE_QUANT`` into a pipeline quantization config.
+        """Translate the model's quantisation into a pipeline quantization config.
 
-        diffusers>=0.41.0 rejects a bare backend config here -- it wants a
+        diffusers>=0.42.0 rejects a bare backend config here -- it wants a
         ``PipelineQuantizationConfig`` that maps a component name to a config --
         so ``int8``/``int4`` used to fail the whole load with a ``ValueError``.
         The transformer is a diffusers model and the text encoder is a
         transformers model, and each side has its own ``QuantoConfig`` flavour.
+
+        The Turbo checkpoint is served as Q4 (``int4``) for both the DiT and the
+        text encoder; the VAE and scheduler are left in bf16.
         """
 
-        quant = self.settings.quant
+        quant = self.settings.quant_for(self.model)
         if quant == "none":
             return None
         try:
@@ -305,12 +420,12 @@ class DiffusersEngine(BaseEngine):
             )
         except ImportError as exc:
             raise EngineError(
-                f"Quantisierung {quant} braucht diffusers>=0.41.0, transformers "
+                f"Quantisierung {quant} braucht diffusers>=0.42.0, transformers "
                 "und optimum-quanto (pip install optimum-quanto)."
             ) from exc
 
         # Only the two components that dominate the footprint are quantised;
-        # the VAE is 1.4 GB and int8 weights visibly hurt its output.
+        # the VAE is 1.4 GB and int8/int4 weights visibly hurt its output.
         return PipelineQuantizationConfig(
             quant_mapping={
                 "transformer": QuantoConfig(weights_dtype=quant),
@@ -340,7 +455,10 @@ class DiffusersEngine(BaseEngine):
             kwargs["negative_prompt"] = negative
 
         started = time.monotonic()
-        with torch.inference_mode():
+        # no_grad, not inference_mode: optimum-quanto's QuantizedLinearFunction
+        # calls .t() on quantized weights, which raises "Cannot set
+        # version_counter for inference tensor" under inference_mode.
+        with torch.no_grad():
             result = self._pipe(**kwargs)
         latency_ms = int(round((time.monotonic() - started) * 1000))
 

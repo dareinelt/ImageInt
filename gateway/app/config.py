@@ -28,6 +28,12 @@ DEFAULT_ENHANCER_MODEL = "Qwen/Qwen-Image-2.1-PE-T2I"
 #: (diffusers + transformers on CPU).
 DEFAULT_IMAGE_MODEL = "Qwen/Qwen-Image-2.1"
 
+#: The accelerated checkpoint. Same architecture, stored 8-step schedule and
+#: served as Q4 (int4) for DiT and text encoder. The image server only offers
+#: it when it detects a CUDA GPU; the gateway filters it by what the server
+#: reports.
+TURBO_IMAGE_MODEL = "Qwen/Qwen-Image-2.1-Turbo"
+
 LOG_LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
 
 #: The two routes an image server can expose, and their URL paths. ``images`` is
@@ -62,6 +68,62 @@ ENHANCER_MAX_NEW_TOKENS = 16256
 #: 1.0, which is why ``IMAGEINT_IMAGE_NEGATIVE_PROMPT`` is normally empty.
 IMAGE_STEPS = 40
 IMAGE_TRUE_CFG_SCALE = 1.0
+
+#: Metadata of the selectable image checkpoints. The gateway needs the steps
+#: because it sends them explicitly in the Images request; the image server
+#: knows the same catalog. Turbo ignores ``num_inference_steps`` in favour of
+#: its stored 8-step schedule, but 8 is still the honest value to report.
+IMAGE_MODEL_PROFILES: dict[str, dict] = {
+    DEFAULT_IMAGE_MODEL: {
+        "label": "Qwen-Image-2.1",
+        "description": (
+            "Das dokumentierte Basismodell mit 40 Denoising-Schritten. "
+            "Die Quantisierung folgt IMAGEINT_IMAGE_QUANT."
+        ),
+        "steps": IMAGE_STEPS,
+        "true_cfg_scale": IMAGE_TRUE_CFG_SCALE,
+        "quant": None,
+    },
+    TURBO_IMAGE_MODEL: {
+        "label": "Qwen-Image-2.1-Turbo",
+        "description": (
+            "Beschleunigter Checkpoint mit gespeichertem 8-Schritt-Zeitplan. "
+            "DiT und Text-Encoder laufen in Q4 (int4); verfügbar mit erkannter "
+            "CUDA-GPU (oder ausdrücklichem CPU-Testmodus)."
+        ),
+        "steps": 8,
+        "true_cfg_scale": IMAGE_TRUE_CFG_SCALE,
+        "quant": "int4",
+    },
+}
+
+
+def image_model_ids(configured: str = "") -> tuple[str, ...]:
+    """Ids the gateway can name, including a custom configured checkpoint."""
+
+    ids = list(IMAGE_MODEL_PROFILES)
+    configured = (configured or "").strip()
+    if configured and configured not in ids:
+        ids.append(configured)
+    return tuple(ids)
+
+
+def image_model_profile(model: str, configured: str = "") -> dict:
+    """Display metadata and defaults of one image model."""
+
+    profile = IMAGE_MODEL_PROFILES.get(model)
+    if profile:
+        return {"id": model, **profile}
+    configured_steps = IMAGE_STEPS
+    return {
+        "id": model,
+        "label": model.rsplit("/", 1)[-1] or model,
+        "description": "",
+        "steps": configured_steps,
+        "true_cfg_scale": IMAGE_TRUE_CFG_SCALE,
+        "quant": None,
+    }
+
 
 #: The model card's native canvas is 2048x2048; the ratio table below maps the
 #: enhancer's ``wh_ratio`` onto the documented sizes.
@@ -227,6 +289,11 @@ def load_settings() -> Settings:
     if log_level not in LOG_LEVELS:
         log_level = "INFO"
 
+    image_model = _text("IMAGEINT_IMAGE_MODEL", DEFAULT_IMAGE_MODEL)
+    image_default_steps = int(
+        (IMAGE_MODEL_PROFILES.get(image_model) or {}).get("steps") or IMAGE_STEPS
+    )
+
     return Settings(
         token=_text("IMAGEINT_TOKEN"),
         public_url=_text("IMAGEINT_PUBLIC_URL").rstrip("/"),
@@ -269,10 +336,10 @@ def load_settings() -> Settings:
             url=_text("IMAGEINT_IMAGE_URL", DEFAULT_IMAGE_URL).rstrip("/"),
             token=_text("IMAGEINT_IMAGE_TOKEN"),
             timeout=_number("IMAGEINT_IMAGE_TIMEOUT", 1800, 10, 14400),
-            model=_text("IMAGEINT_IMAGE_MODEL", DEFAULT_IMAGE_MODEL),
+            model=image_model,
             quant=_text("IMAGEINT_IMAGE_QUANT", "none"),
             route=_image_route(_text("IMAGEINT_IMAGE_ROUTE", "images")),
-            steps=_number("IMAGEINT_IMAGE_STEPS", IMAGE_STEPS, 1, 200),
+            steps=_number("IMAGEINT_IMAGE_STEPS", image_default_steps, 1, 200),
             true_cfg_scale=_decimal(
                 "IMAGEINT_IMAGE_TRUE_CFG_SCALE", IMAGE_TRUE_CFG_SCALE, 0.0, 20.0
             ),

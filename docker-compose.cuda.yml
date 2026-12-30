@@ -17,16 +17,21 @@
 # Sizing: the memory ceilings drop to a few gigabytes each, because the weights
 # live in VRAM now. The *system* RAM requirement of the gateway (32 GB) stays as
 # documented; a CUDA host with less RAM only has to hold the host page cache.
-# Rough VRAM budget:
+# VRAM budget:
 #
-#   enhancer  Qwen-Image-2.1-PE-T2I bf16   ~19 GB + KV cache   -> 24 GB card
-#   image     Qwen-Image-2.1 bf16          ~33 GB + activations -> 40 GB card
+#   enhancer  Qwen-Image-2.1-PE-T2I bf16   ~19 GB + KV cache
+#   image     Qwen-Image-2.1 bf16          ~33 GB + activations
+#   image     Qwen-Image-2.1-Turbo (Q4)    ~10 GB gesamt, dank automatischem
+#                                           CPU-Offloading im 8-GB-VRAM-Budget
 #
-# The image pipeline is the bigger of the two because diffusers keeps the text
-# encoder, the DiT and the VAE resident. Both models at once therefore want
-# ~60 GB of VRAM. On a single 24 GB card run one of them at a time (see README
-# "CUDA"), or keep the enhancer on CPU and only the image model on the GPU --
-# mixing is allowed, because the two services are independent.
+# Qwen-Image-2.1-Turbo wird nur angeboten, wenn die Bildserver-Instanz eine
+# CUDA-GPU erkennt. Der Container wird dann auf die GPU gelegt
+# (IMAGEINT_IMAGE_DEVICE=cuda) und aktiviert automatisch CPU-Offloading
+# (IMAGEINT_IMAGE_CPU_OFFLOAD=auto): DiT (~4 GB Q4) und Text-Encoder (~4,5 GB
+# Q4) rechnen nacheinander auf der GPU, die inaktive Komponente liegt im
+# System-RAM. Das passt auf eine 8-GB-Karte. Das Basismodell in bf16 braucht
+# dagegen weiterhin ~40 GB VRAM; auf kleinen Karten am besten das Basismodell
+# nicht laden bzw. auf Turbo umschalten.
 #
 # The AVX2 part of the hardware requirement does not apply on a CUDA host; the
 # gateway reports it as "entfällt" in GET /v1/config.
@@ -86,8 +91,13 @@ services:
       # bfloat16 is native on Ampere and newer. On an older card use
       # IMAGEINT_IMAGE_DTYPE=float16, which halves the VRAM need.
       IMAGEINT_IMAGE_DTYPE: ${IMAGEINT_IMAGE_DTYPE:-bfloat16}
-      # VRAM is not the constraint any more, so the quantisation stays off.
+      # The base checkpoint follows IMAGEINT_IMAGE_QUANT; the Turbo checkpoint
+      # is always Q4 (IMAGEINT_IMAGE_TURBO_QUANT=int4).
       IMAGEINT_IMAGE_QUANT: ${IMAGEINT_IMAGE_QUANT:-none}
+      IMAGEINT_IMAGE_TURBO_QUANT: ${IMAGEINT_IMAGE_TURBO_QUANT:-int4}
+      # 8 GB VRAM baseline: offload pipeline components to system RAM
+      # automatically while they are not executing.
+      IMAGEINT_IMAGE_CPU_OFFLOAD: ${IMAGEINT_IMAGE_CPU_OFFLOAD:-auto}
     deploy:
       resources:
         limits:

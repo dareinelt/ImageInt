@@ -10,7 +10,13 @@ side. Three routes matter:
     contract is built on.
 
 ``GET /v1/models``
-    The served model id, so a deployment can be inspected without guessing.
+    The selectable model ids, with the active one marked, so a deployment can
+    be inspected without guessing.
+
+``POST /v1/models/select``
+    Switch the image server to another catalog model. The switch unloads the
+    current pipeline and loads the new weights in the background; ``/health``
+    reports 503 and the download progress while that happens.
 
 ``POST /v1/warmup``
     Start loading the weights without rendering anything, and answer at once.
@@ -38,7 +44,15 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .config import DOCUMENTED_SIZES, Settings, load_settings, snap
+from .config import (
+    DOCUMENTED_SIZES,
+    TURBO_MODEL,
+    Settings,
+    available_models,
+    load_settings,
+    model_profile,
+    snap,
+)
 from .engine import BaseEngine, EngineError, RenderRequest, build_engine
 
 log = logging.getLogger("imageint.image")
@@ -62,6 +76,8 @@ class ImageRequest(BaseModel):
 
     ``size`` is the OpenAI spelling and wins over ``width``/``height``; the
     gateway sends ``size`` because that is what the Images API documents.
+    ``model`` selects one of the catalog checkpoints; empty means the active
+    model of this server.
     """
 
     model: str = ""
@@ -76,6 +92,49 @@ class ImageRequest(BaseModel):
     seed: Optional[int] = None
     response_format: str = "b64_json"
     stream: bool = False
+
+
+class ModelSelectRequest(BaseModel):
+    """Body of ``POST /v1/models/select``."""
+
+    model: str = Field(min_length=1)
+
+
+def _models_catalog(settings: Settings, engine: BaseEngine) -> list[dict]:
+    """All selectable models, active first, with their deployment metadata."""
+
+    status = engine.status()
+    active = engine.model
+    ids = list(available_models(settings.model, settings.cuda_gpu, settings.allow_cpu_turbo))
+    if active in ids:
+        ids.remove(active)
+        ids.insert(0, active)
+
+    catalog: list[dict] = []
+    for model_id in ids:
+        profile = model_profile(model_id)
+        catalog.append(
+            {
+                "id": model_id,
+                "object": "model",
+                "owned_by": "imageint",
+                "label": profile.get("label") or model_id,
+                "description": profile.get("description") or "",
+                "steps": profile.get("steps"),
+                "quant": settings.quant_for(model_id),
+                "active": model_id == active,
+                "loaded": model_id == active and status["state"] == "ready",
+                "state": (
+                    status["state"]
+                    if model_id == active
+                    else "not_loaded"
+                ),
+                "device": status["device"],
+                "dtype": status["dtype"],
+                "engine": status["engine"],
+            }
+        )
+    return catalog
 
 
 def _parse_size(value: str) -> Optional[tuple[int, int]]:
@@ -153,7 +212,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app = FastAPI(
         title="ImageInt image server",
         version=__version__,
-        summary="Qwen-Image-2.1 on CPU through diffusers and transformers",
+        summary="Qwen-Image-2.1 and Qwen-Image-2.1-Turbo through diffusers and transformers",
         lifespan=lifespan,
     )
     app.state.settings = resolved
@@ -187,7 +246,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "service": "ImageInt image server",
             "version": __version__,
-            "model": app.state.settings.model,
+            "model": app.state.engine.model,
+            "models": list(
+                available_models(
+                    app.state.settings.model,
+                    app.state.settings.cuda_gpu,
+                    app.state.settings.allow_cpu_turbo,
+                )
+            ),
+            "cuda_gpu": app.state.settings.cuda_gpu,
+            "turbo_cpu_test": app.state.settings.allow_cpu_turbo,
             "engine": app.state.engine.name,
             "uptime_seconds": round(time.time() - started_at, 1),
             "docs": "/docs",
@@ -216,22 +284,75 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/v1/models", tags=["service"], dependencies=[Depends(require_token)])
     async def models() -> dict:
-        status = app.state.engine.status()
+        catalog = _models_catalog(app.state.settings, app.state.engine)
+        for entry in catalog:
+            entry["created"] = int(started_at)
         return {
             "object": "list",
-            "data": [
-                {
-                    "id": app.state.settings.model,
-                    "object": "model",
-                    "created": int(started_at),
-                    "owned_by": "imageint",
-                    "device": status["device"],
-                    "dtype": status["dtype"],
-                    "quant": status["quant"],
-                    "engine": status["engine"],
-                }
-            ],
+            "active": app.state.engine.model,
+            "data": catalog,
         }
+
+    @app.post(
+        "/v1/models/select",
+        tags=["service"],
+        dependencies=[Depends(require_token)],
+    )
+    async def select_model(payload: ModelSelectRequest) -> JSONResponse:
+        """Switch the served checkpoint to another catalog model.
+
+        Answers 200 when the model is already loaded and 202 when the switch
+        (unload + weight load) runs in the background. ``GET /health`` reports
+        503 with the new model id and download progress while loading.
+        """
+
+        model = payload.model.strip()
+        available = list(
+            available_models(
+                app.state.settings.model,
+                app.state.settings.cuda_gpu,
+                app.state.settings.allow_cpu_turbo,
+            )
+        )
+        if model not in available:
+            if model == TURBO_MODEL:
+                raise ServerError(
+                    400,
+                    "Qwen-Image-2.1-Turbo wird nur mit erkannter CUDA-GPU bereitgestellt.",
+                    "cuda_required",
+                )
+            raise ServerError(
+                400,
+                f"Unbekanntes Modell '{model}'. Verfügbar: {', '.join(available)}.",
+                "unknown_model",
+            )
+
+        engine = app.state.engine
+        try:
+            status = engine.select_model(model)
+        except EngineError as exc:
+            raise ServerError(500, str(exc), "engine_unavailable") from exc
+
+        ready = status["state"] == "ready"
+        state = status["state"]
+        return JSONResponse(
+            {
+                "ok": True,
+                "model": engine.model,
+                "active_model": engine.model,
+                "available_models": available,
+                "state": state,
+                "ready": ready,
+                "loading": state in ("idle", "loading"),
+                "quant": status["quant"],
+                "message": (
+                    f"Das Modell {engine.model} ist geladen."
+                    if ready
+                    else f"Das Modell {engine.model} wird geladen."
+                ),
+            },
+            status_code=200 if ready else 202,
+        )
 
     @app.post("/v1/warmup", tags=["service"], dependencies=[Depends(require_token)])
     async def warmup() -> JSONResponse:
@@ -300,12 +421,42 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         except ValueError as exc:
             raise ServerError(400, str(exc), "bad_request") from exc
 
+        engine = app.state.engine
+        model = (payload.model or "").strip() or engine.model
+        available = list(
+            available_models(
+                resolved.model, resolved.cuda_gpu, resolved.allow_cpu_turbo
+            )
+        )
+        if model not in available:
+            if model == TURBO_MODEL:
+                raise ServerError(
+                    400,
+                    "Qwen-Image-2.1-Turbo wird nur mit erkannter CUDA-GPU bereitgestellt.",
+                    "cuda_required",
+                )
+            raise ServerError(
+                400,
+                f"Unbekanntes Modell '{model}'. Verfügbar: {', '.join(available)}.",
+                "unknown_model",
+            )
+        if model != engine.model:
+            # Switching loads another checkpoint and can take minutes; start it
+            # in the background and answer with the same 503 the loading
+            # contract uses, so the gateway/client retries instead of blocking.
+            engine.select_model(model)
+            raise ServerError(
+                LOADING_STATUS,
+                f"Das Modell {model} wird geladen. Bitte in Kürze erneut versuchen.",
+                "engine_unavailable",
+            )
+
         request = RenderRequest(
             prompt=prompt,
             negative_prompt=payload.negative_prompt,
             width=width,
             height=height,
-            steps=payload.num_inference_steps or resolved.steps,
+            steps=payload.num_inference_steps or resolved.steps_for(model),
             true_cfg_scale=(
                 resolved.true_cfg_scale
                 if payload.true_cfg_scale is None
@@ -315,16 +466,17 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         )
 
         try:
-            image, meta = app.state.engine.generate(request)
+            image, meta = engine.generate(request)
         except EngineError as exc:
-            status = app.state.engine.status()
+            status = engine.status()
             code = LOADING_STATUS if status["loading"] else 500
             raise ServerError(code, str(exc), "engine_unavailable") from exc
 
         log.info(
-            "[image] rendered %sx%s in %s ms (seed %s)",
+            "[image] rendered %sx%s with %s in %s ms (seed %s)",
             width,
             height,
+            model,
             meta.get("latency_ms"),
             meta.get("seed"),
         )
@@ -332,15 +484,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return JSONResponse(
             {
                 "created": int(time.time()),
-                "model": resolved.model,
-                "engine": app.state.engine.name,
+                "model": model,
+                "engine": engine.name,
                 "size": f"{width}x{height}",
                 "data": [
                     {
                         "b64_json": base64.b64encode(image).decode("ascii"),
                         "width": width,
                         "height": height,
-                        "model": resolved.model,
+                        "model": model,
                         "seed": meta.get("seed"),
                     }
                 ],

@@ -270,6 +270,14 @@ services:
       # none (bf16) | int8 | int4, applied through optimum-quanto. int8 is the
       # documented setting for a 32 GB host.
       IMAGEINT_IMAGE_QUANT: ${IMAGEINT_IMAGE_QUANT:-none}
+      # Q4 (int4) for the Turbo checkpoint's DiT and text encoder.
+      IMAGEINT_IMAGE_TURBO_QUANT: ${IMAGEINT_IMAGE_TURBO_QUANT:-int4}
+      # auto enables model CPU offloading on a detected CUDA GPU so Turbo fits
+      # the 8 GB VRAM baseline.
+      IMAGEINT_IMAGE_CPU_OFFLOAD: ${IMAGEINT_IMAGE_CPU_OFFLOAD:-auto}
+      # Explicit test-only opt-in: offer Turbo on a CPU host as well. Default
+      # false keeps the CUDA-only rule.
+      IMAGEINT_IMAGE_TURBO_ALLOW_CPU: ${IMAGEINT_IMAGE_TURBO_ALLOW_CPU:-false}
       IMAGEINT_IMAGE_ENGINE: ${IMAGEINT_IMAGE_ENGINE:-diffusers}
       IMAGEINT_IMAGE_TOKEN: ${IMAGEINT_IMAGE_TOKEN:-}
       IMAGEINT_IMAGE_PORT: "8000"
